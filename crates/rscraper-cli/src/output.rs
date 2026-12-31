@@ -1,6 +1,6 @@
 //! Sole owner of CLI stdout/stderr presentation.
 
-use crate::{doctor, github, social, web};
+use crate::{doctor, github, social, web, youtube};
 use anyhow::Result as AnyResult;
 use rscraper_core::Error;
 use serde::Serialize;
@@ -21,10 +21,7 @@ pub fn emit_json_value(json_output: bool, value: &serde_json::Value, human: &str
 }
 
 pub fn emit_error(json_output: bool, error: &anyhow::Error) -> AnyResult<()> {
-    let (code, message) = error
-        .downcast_ref::<Error>()
-        .map(core_error)
-        .unwrap_or(("operation_failed", "operation failed".into()));
+    let (code, message) = error_details(error);
     if json_output {
         writeln!(
             io::stdout(),
@@ -40,6 +37,29 @@ pub fn emit_error(json_output: bool, error: &anyhow::Error) -> AnyResult<()> {
         writeln!(io::stderr(), "error: {message}")?;
     }
     Ok(())
+}
+
+fn error_details(error: &anyhow::Error) -> (&'static str, String) {
+    if let Some(error) = error.downcast_ref::<Error>() {
+        core_error(error)
+    } else if let Some(error) = error.downcast_ref::<youtube::CaptionsUnavailable>() {
+        ("captions_unavailable", error.to_string())
+    } else {
+        ("operation_failed", "operation failed".into())
+    }
+}
+
+#[test]
+fn caption_unavailability_is_actionable_without_exposing_error_context() {
+    let error = anyhow::Error::new(youtube::CaptionsUnavailable).context("signed-url-sentinel");
+    let (code, message) = error_details(&error);
+    assert_eq!(code, "captions_unavailable");
+    assert!(message.contains("YouTube"));
+    assert!(!message.contains("sentinel"));
+    assert_eq!(
+        error_details(&anyhow::anyhow!("secret-sentinel")).0,
+        "operation_failed"
+    );
 }
 
 pub fn emit_cli_parse_error(json_output: bool, error: &clap::Error) -> AnyResult<()> {

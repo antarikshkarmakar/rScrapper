@@ -137,6 +137,43 @@ fn unknown_setup_platform_reports_the_actual_name_before_filesystem_mutation() {
 }
 
 #[test]
+fn reddit_setup_explains_oauth_without_installing_placeholder_credentials() {
+    let directory = TempDir::new().unwrap();
+    let output = rscraper()
+        .env("RSCRAPER_HOME", directory.path())
+        .args(["--json", "setup", "reddit"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let steps = value["steps"].to_string();
+    assert!(steps.contains("RSCRAPER_REDDIT_ACCESS_TOKEN"));
+    assert!(steps.contains("RSCRAPER_REDDIT_USERNAME"));
+    assert!(!directory.path().join("reddit.cookies.txt").exists());
+}
+
+#[test]
+fn partial_reddit_oauth_configuration_fails_without_printing_the_token() {
+    let directory = TempDir::new().unwrap();
+    let output = rscraper()
+        .env("RSCRAPER_HOME", directory.path())
+        .env("RSCRAPER_REDDIT_ACCESS_TOKEN", "token-sentinel")
+        .env_remove("RSCRAPER_REDDIT_USERNAME")
+        .args(["--json", "social", "reddit", "rust"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["error"]["code"], "invalid_input");
+    assert!(value["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("RSCRAPER_REDDIT_USERNAME"));
+    assert!(!value.to_string().contains("token-sentinel"));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
 fn fixture_free_setup_json_keeps_the_documented_output_shape() {
     let directory = TempDir::new().unwrap();
     let output = rscraper()

@@ -165,6 +165,35 @@ rscraper doctor [--json] [--live]
 `get` and search default to 5 results; GitHub issues and Reddit default to 10;
 Bilibili defaults to 5. CLI parsers enforce their documented maxima.
 
+#### Reddit search
+
+Reddit can deny public searches with HTTP 403, including for network security
+reasons. Run `rscraper setup reddit` for configuration guidance. For an
+[approved Reddit Data API client](https://support.reddithelp.com/hc/en-us/articles/16160319875092-Reddit-Data-API-Wiki),
+set both variables below in the CLI process environment. Keep access tokens
+out of command arguments, logs, and source control.
+
+| Setting | Meaning |
+| --- | --- |
+| `RSCRAPER_REDDIT_ACCESS_TOKEN` | Current OAuth access token with read scope, without the Bearer prefix |
+| `RSCRAPER_REDDIT_USERNAME` | App developer's Reddit username without the `/u/` prefix, used in the User-Agent |
+
+OAuth search uses only `https://oauth.reddit.com/search`. It sends no
+browser cookies, follows no redirects, and never retries anonymously.
+Supply a fresh token when it expires. Without either variable, the legacy
+public search uses an existing `reddit.cookies.txt` if present. Setup no
+longer writes placeholder credentials. Access depends on Reddit's policies.
+
+#### YouTube subtitles
+
+`rscraper youtube subs` requests JSON3 without rewriting the other signed
+query parameters. If the response is empty, it tries the original player
+URL and at most one distinct alternate track in the same language. If no
+tracks are listed, it checks the English timed-text endpoints. A listed
+track can still return no text. In that case the CLI exits unsuccessfully
+with JSON error code `captions_unavailable`. HTTP and parsing errors stop
+the operation immediately.
+
 ### `rscraper-api`
 
 | Method | Path | JSON request | Limit notes |
@@ -233,8 +262,8 @@ sessions use temporary profiles and an owned policy proxy. See
 
 - Live providers change markup, availability, authentication, quotas, and terms;
   deterministic fixture tests cannot guarantee a provider works today.
-- Social adapters are structural parsers, not official provider APIs. Some need
-  user-supplied cookies, and cookies may expire or be challenged.
+- Reddit supports an approved OAuth client. Other social adapters may need
+  user-supplied cookies, which can expire or be challenged.
 - rScrapper does not solve CAPTCHA, challenge, paywall, or other protection
   pages, and it does not promise access to every site.
 - Chromium fallback is heuristic and depends on a compatible local executable.

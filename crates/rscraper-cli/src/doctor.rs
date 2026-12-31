@@ -264,6 +264,14 @@ fn check_cookie_files(config_dir: &std::path::Path) -> Vec<Check> {
         let path = config_dir.join(file_name);
         match fs::symlink_metadata(&path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if platform == "reddit" {
+                    return Check {
+                        name: format!("cookies: {platform}"),
+                        status: Status::Ok,
+                        detail: "no cookie file needed for Reddit OAuth or anonymous search".into(),
+                        fix: None,
+                    };
+                }
                 return Check {
                     name: format!("cookies: {platform}"),
                     status: Status::Warn,
@@ -297,9 +305,10 @@ fn check_cookie_files(config_dir: &std::path::Path) -> Vec<Check> {
                 name: format!("cookies: {platform}"),
                 status: Status::Fail,
                 detail: "cookie file is insecure or malformed".into(),
-                fix: Some(format!(
-                    "repair permissions with `chmod 600 -- <cookie-file>` or rerun `rscraper setup {platform}`"
-                )),
+                fix: Some(
+                    "check cookie syntax and owner-only permissions (`chmod 600 -- <cookie-file>`)"
+                        .into(),
+                ),
             },
         }
     })
@@ -565,6 +574,29 @@ mod tests {
             live.fetch.preflight_request(&redirected),
             Err(Error::Policy(_))
         ));
+    }
+
+    #[test]
+    fn reddit_cookie_is_optional_but_an_invalid_file_still_fails() {
+        let directory = TempDir::new().unwrap();
+        let reddit_check = || {
+            check_cookie_files(directory.path())
+                .into_iter()
+                .find(|check| check.name == "cookies: reddit")
+                .unwrap()
+        };
+        let missing = reddit_check();
+        assert_eq!(missing.status, Status::Ok);
+        assert!(missing.fix.is_none());
+
+        fs::write(
+            directory.path().join("reddit.cookies.txt"),
+            "invalid cookie",
+        )
+        .unwrap();
+        let invalid = reddit_check();
+        assert_eq!(invalid.status, Status::Fail);
+        assert!(!invalid.fix.unwrap().contains("setup reddit"));
     }
 
     #[cfg(unix)]

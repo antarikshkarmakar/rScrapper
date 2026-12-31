@@ -146,7 +146,7 @@ async fn live_github_repo_is_structural_or_reports_rate_limit() {
 
 #[tokio::test]
 #[ignore = "live Reddit smoke; requires RSCRAPER_LIVE_TESTS=1"]
-async fn live_reddit_is_structural_or_reports_rate_limit() {
+async fn live_reddit_is_structural_or_reports_provider_state() {
     require_live_tests();
     let context = AppContext::try_default().unwrap();
     match social::reddit(&context, "rust", 3).await {
@@ -157,6 +157,7 @@ async fn live_reddit_is_structural_or_reports_rate_limit() {
                 .iter()
                 .all(|post| !post.title.is_empty() && post.url.has_host()));
         }
+        Err(Error::Authentication(reason)) => eprintln!("Reddit access denied: {reason}"),
         Err(error) => assert!(recognized_core_error(&error), "{error}"),
     }
 }

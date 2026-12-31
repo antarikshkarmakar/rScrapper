@@ -113,50 +113,72 @@ pub async fn subs_with_context(context: &AppContext, video: &str, json_out: bool
     web::ensure_success(page.status, &page.url, None)?;
 
     let tracks = available_caption_tracks(&page.html)?;
-    if let Some(track) = select_caption_track(&tracks, None) {
-        let transcript = fetch_transcript(context, track).await?;
-        if !transcript.is_empty() {
-            return web::emit(
-                json_out,
-                &json!({ "video": id, "url": watch, "subtitles": transcript }),
-                &transcript,
-            );
+    let transcript = first_transcript(&id, &tracks, |url| fetch_transcript(context, url)).await?;
+    web::emit(
+        json_out,
+        &json!({ "video": id, "url": watch, "subtitles": transcript }),
+        &transcript,
+    )
+}
+
+async fn first_transcript<F, Fut>(id: &str, tracks: &[CaptionTrack], mut fetch: F) -> Result<String>
+where
+    F: FnMut(Url) -> Fut,
+    Fut: std::future::Future<Output = CoreResult<String>>,
+{
+    let mut urls = Vec::with_capacity(3);
+    if let Some(preferred) = select_caption_track(tracks, None) {
+        // Keep the player's exact URL as a fallback if the requested format
+        // is empty. Try at most one other track in the selected language.
+        let json3 = with_json3_format(preferred.base_url.clone());
+        urls.push(json3);
+        if !urls.contains(&preferred.base_url) {
+            urls.push(preferred.base_url.clone());
+        }
+        if let Some(alternate) = tracks
+            .iter()
+            .filter(|track| {
+                track
+                    .language_code
+                    .eq_ignore_ascii_case(&preferred.language_code)
+            })
+            .map(|track| with_json3_format(track.base_url.clone()))
+            .find(|url| !urls.contains(url))
+        {
+            urls.push(alternate);
+        }
+    } else {
+        for lang in ["en", "en-US"] {
+            urls.push(validate_caption_url(&format!(
+                "https://www.youtube.com/api/timedtext?v={id}&lang={lang}&fmt=json3"
+            ))?);
         }
     }
-
-    for lang in ["en", "en-US"] {
-        let tt = format!("https://www.youtube.com/api/timedtext?v={id}&lang={lang}");
-        let track = CaptionTrack {
-            base_url: validate_caption_url(&tt)?,
-            language_code: lang.to_string(),
-            name: lang.to_string(),
-            is_generated: false,
-        };
-        let transcript = fetch_transcript(context, &track).await?;
+    for url in urls {
+        // Only an empty, successful response permits another attempt.
+        let transcript = fetch(url).await?;
         if !transcript.is_empty() {
-            return web::emit(
-                json_out,
-                &json!({ "video": id, "url": watch, "subtitles": transcript }),
-                &transcript,
-            );
+            return Ok(transcript);
         }
     }
 
     Err(CaptionsUnavailable.into())
 }
 
-async fn fetch_transcript(context: &AppContext, track: &CaptionTrack) -> CoreResult<String> {
-    let json3_url = with_json3_format(track.base_url.clone());
-    let mut request = FetchRequest::request(json3_url.as_str())?;
+async fn fetch_transcript(context: &AppContext, url: Url) -> CoreResult<String> {
+    let mut request = FetchRequest::request(url.as_str())?;
     request.host_restriction = Some(caption_host_restriction()?);
     let response = context.fetch.fetch_raw_request(request).await?;
     parse_transcript_response(&response)
 }
 
 fn parse_transcript_response(response: &rscraper_core::RawResponse) -> CoreResult<String> {
+    let mut public_url = response.url.clone();
+    public_url.set_query(None);
+    public_url.set_fragment(None);
     web::ensure_success(
         response.status,
-        &response.url,
+        &public_url,
         response.rate_limit.retry_after_secs,
     )?;
     let bytes = response
@@ -1542,19 +1564,17 @@ fn is_allowed_youtube_or_google_host(url: &Url) -> bool {
 }
 
 fn with_json3_format(mut url: Url) -> Url {
-    let pairs: Vec<(String, String)> = url
-        .query_pairs()
-        .filter(|(name, _)| name != "fmt")
-        .map(|(name, value)| (name.into_owned(), value.into_owned()))
+    // Re-serializing the entire query changes signed values (e.g. commas,
+    // escaped spaces and percent-escape casing). Decode only to identify fmt.
+    let mut pairs: Vec<_> = url
+        .query()
+        .unwrap_or_default()
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .filter(|pair| !url::form_urlencoded::parse(pair.as_bytes()).any(|(name, _)| name == "fmt"))
         .collect();
-    url.set_query(None);
-    {
-        let mut query = url.query_pairs_mut();
-        for (name, value) in pairs {
-            query.append_pair(&name, &value);
-        }
-        query.append_pair("fmt", "json3");
-    }
+    pairs.push("fmt=json3");
+    url.set_query(Some(&pairs.join("&")));
     url
 }
 
@@ -1688,6 +1708,87 @@ fn xml_parse_error(error: impl std::fmt::Display) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn empty_player_responses_try_original_then_a_distinct_same_language_track() {
+        let mut tracks =
+            parse_caption_tracks(include_str!("../tests/fixtures/youtube-player.html")).unwrap();
+        tracks.insert(1, tracks[0].clone());
+        let mut calls = Vec::new();
+        let text = first_transcript("abc_def-123", &tracks, |url| {
+            let generated = url
+                .query_pairs()
+                .any(|(key, value)| key == "kind" && value == "asr");
+            calls.push(url);
+            std::future::ready(Ok(if generated {
+                "spoken text".into()
+            } else {
+                String::new()
+            }))
+        })
+        .await
+        .unwrap();
+        assert_eq!(text, "spoken text");
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[1], tracks[0].base_url);
+        assert_eq!(calls[2], with_json3_format(tracks[2].base_url.clone()));
+    }
+
+    #[tokio::test]
+    async fn caption_fallback_stops_at_the_first_success_or_error() {
+        let tracks =
+            parse_caption_tracks(include_str!("../tests/fixtures/youtube-player.html")).unwrap();
+        let mut calls = 0;
+        let text = first_transcript("abc_def-123", &tracks, |_| {
+            calls += 1;
+            std::future::ready(Ok("first".into()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(text, "first");
+        assert_eq!(calls, 1);
+        let error = first_transcript("abc_def-123", &tracks, |_| {
+            calls += 1;
+            std::future::ready(Err(Error::RateLimited {
+                retry_after_secs: Some(60),
+            }))
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<Error>(),
+            Some(Error::RateLimited { .. })
+        ));
+        assert_eq!(calls, 2);
+    }
+
+    #[tokio::test]
+    async fn no_player_tracks_try_only_the_two_legacy_languages_then_report_empty() {
+        let mut calls = Vec::new();
+        let error = first_transcript("abc_def-123", &[], |url| {
+            calls.push(url);
+            std::future::ready(Ok(String::new()))
+        })
+        .await
+        .unwrap_err();
+        assert!(error.is::<CaptionsUnavailable>());
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].query(), Some("v=abc_def-123&lang=en&fmt=json3"));
+        assert_eq!(calls[1].query(), Some("v=abc_def-123&lang=en-US&fmt=json3"));
+    }
+
+    #[test]
+    fn json3_format_preserves_signed_query_bytes_and_replaces_only_format() {
+        let url = Url::parse(
+            "https://www.youtube.com/api/timedtext?sparams=v,lang&name=Main%20Track&sig=a%2fb%2Bc&fmt=srv3&%66mt=xml&flag",
+        ).unwrap();
+        let formatted = with_json3_format(url);
+        assert_eq!(
+            formatted.query().unwrap(),
+            "sparams=v,lang&name=Main%20Track&sig=a%2fb%2Bc&flag&fmt=json3"
+        );
+        assert_eq!(with_json3_format(formatted.clone()), formatted);
+    }
 
     #[test]
     fn missing_tracks_allow_fallback_but_interstitials_and_unsafe_urls_do_not() {

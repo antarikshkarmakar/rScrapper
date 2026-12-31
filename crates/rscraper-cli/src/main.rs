@@ -45,7 +45,7 @@ enum Cmd {
     /// Public and authenticated social-platform adapters.
     #[command(subcommand)]
     Social(SocialCmd),
-    /// Create a private platform cookie template without overwriting data.
+    /// Show platform access instructions and create a cookie template when needed.
     Setup { platform: String },
     /// Run deterministic local health checks.
     Doctor {
@@ -85,7 +85,7 @@ enum GithubCmd {
 enum SocialCmd {
     /// Twitter/X timeline or search using private local cookies.
     Twitter { query: Option<String> },
-    /// Public Reddit search.
+    /// Search Reddit. See `rscraper setup reddit` for OAuth configuration.
     Reddit {
         query: String,
         #[arg(short = 'n', long, default_value_t = 10)]

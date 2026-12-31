@@ -6,8 +6,8 @@ use crate::cookies::{
 };
 use crate::web::ensure_success;
 use reqwest::cookie::CookieStore;
-use reqwest::header::COOKIE;
-use rscraper_core::{truncate_chars, Error, FetchRequest, Result};
+use reqwest::header::{HeaderValue, ACCEPT, AUTHORIZATION, COOKIE, USER_AGENT};
+use rscraper_core::{truncate_chars, Error, FetchRequest, FetchStep, Result};
 use scraper::{ElementRef, Html, Selector};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -431,19 +431,128 @@ pub fn parse_linkedin_response(html: &str, query: &str) -> Result<LinkedinRespon
 
 pub async fn reddit(context: &AppContext, query: &str, count: usize) -> Result<RedditResponse> {
     validate_query_count(query, count)?;
-    let mut url = Url::parse("https://www.reddit.com/search.json")
-        .expect("static Reddit search URL is valid");
-    url.query_pairs_mut()
+    let token = std::env::var_os("RSCRAPER_REDDIT_ACCESS_TOKEN");
+    let username = std::env::var_os("RSCRAPER_REDDIT_USERNAME");
+    let request = reddit_request(
+        &context.config_dir,
+        query,
+        count,
+        token.as_deref(),
+        username.as_deref(),
+    )?;
+    // Never forward OAuth credentials or fall back to an anonymous request.
+    let page =
+        if request.headers.contains_key(AUTHORIZATION) {
+            match context.fetch.fetch_request_one_hop(request).await? {
+                FetchStep::Response(page) => page,
+                FetchStep::Redirect(_) => return Err(Error::Authentication(
+                    "Reddit redirected the OAuth request. Check the access token and app approval."
+                        .into(),
+                )),
+            }
+        } else {
+            context.fetch.fetch_request(request).await?
+        };
+    parse_reddit_page(page.status, &page.url, &page.html, query, count)
+}
+
+fn reddit_request(
+    config_dir: &std::path::Path,
+    query: &str,
+    count: usize,
+    token: Option<&std::ffi::OsStr>,
+    username: Option<&std::ffi::OsStr>,
+) -> Result<FetchRequest> {
+    let app = format!(
+        "{}:rscraper:{}",
+        std::env::consts::OS,
+        env!("CARGO_PKG_VERSION")
+    );
+    let mut request = match (token, username) {
+        (None, None) => {
+            let mut request = FetchRequest::request("https://www.reddit.com/search.json")?;
+            request.headers.insert(
+                USER_AGENT,
+                HeaderValue::from_str(&app)
+                    .expect("static application identifier is a valid header"),
+            );
+            let path = config_dir.join("reddit.cookies.txt");
+            if path.try_exists()? {
+                let origin = request.url.clone();
+                attach_cookie(&mut request, &path, &origin)?;
+            }
+            request
+        }
+        (Some(token), Some(username)) => {
+            let invalid = || {
+                Error::InvalidInput(
+                    "Invalid Reddit OAuth configuration. Run `rscraper setup reddit`.".into(),
+                )
+            };
+            let token = token
+                .to_str()
+                .filter(|t| {
+                    (1..=8192).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_graphic())
+                })
+                .ok_or_else(invalid)?;
+            let username = username
+                .to_str()
+                .filter(|u| {
+                    (1..=64).contains(&u.len())
+                        && u.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                })
+                .ok_or_else(invalid)?;
+            let mut request = FetchRequest::request("https://oauth.reddit.com/search")?;
+            let mut auth =
+                HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| invalid())?;
+            auth.set_sensitive(true);
+            request.headers.insert(AUTHORIZATION, auth);
+            request.headers.insert(
+                USER_AGENT,
+                HeaderValue::from_str(&format!("{app} (by /u/{username})"))
+                    .map_err(|_| invalid())?,
+            );
+            request
+        }
+        _ => return Err(Error::InvalidInput(
+            "Set both RSCRAPER_REDDIT_ACCESS_TOKEN and RSCRAPER_REDDIT_USERNAME for Reddit OAuth."
+                .into(),
+        )),
+    };
+    request
+        .headers
+        .insert(ACCEPT, HeaderValue::from_static("application/json"));
+    request
+        .url
+        .query_pairs_mut()
+        .append_pair("raw_json", "1")
         .append_pair("q", query.trim())
         .append_pair("limit", &count.to_string());
-    let mut request = FetchRequest::request(url.as_str())?;
-    let cookie_path = context.config_dir.join("reddit.cookies.txt");
-    if cookie_path.exists() {
-        attach_cookie(&mut request, &cookie_path, &url)?;
+    Ok(request)
+}
+
+fn parse_reddit_page(
+    status: u16,
+    url: &Url,
+    body: &str,
+    query: &str,
+    count: usize,
+) -> Result<RedditResponse> {
+    if matches!(status, 401 | 403) {
+        let reason = if status == 403 && body.to_ascii_lowercase().contains("network security") {
+            "Reddit blocked this request under its network security policy"
+        } else if url.host_str() == Some("oauth.reddit.com") {
+            "Reddit denied API access. Check app approval and the access token's expiry and read scope"
+        } else {
+            "Reddit denied this search. Configure approved OAuth access"
+        };
+        return Err(Error::Authentication(format!(
+            "{reason} (HTTP {status}). Run `rscraper setup reddit`."
+        )));
     }
-    let page = context.fetch.fetch_request(request).await?;
-    ensure_success(page.status, &page.url, None)?;
-    parse_reddit_response(page.html.as_bytes(), query, count)
+    ensure_success(status, url, None)?;
+    parse_reddit_response(body.as_bytes(), query, count)
 }
 
 pub async fn twitter(context: &AppContext, query: Option<&str>) -> Result<TwitterResponse> {
@@ -546,11 +655,12 @@ pub fn setup(context: &AppContext, platform: &str) -> Result<SetupResponse> {
         "reddit" => (
             "optional",
             vec![
-                "Public search works without login.".into(),
-                "If needed, export a reddit_session cookie into the private file.".into(),
+                "Reddit may block public search. Use an approved Reddit Data API application.".into(),
+                "Set RSCRAPER_REDDIT_ACCESS_TOKEN to an OAuth access token with read scope.".into(),
+                "Set RSCRAPER_REDDIT_USERNAME to the app developer's username without /u/.".into(),
             ],
-            Some("reddit.cookies.txt"),
-            Some(b"# Optional; replace the placeholder\nreddit_session=<paste>\n"),
+            None,
+            None,
         ),
         "bilibili" => (
             "no",
@@ -744,5 +854,80 @@ fn json_error(kind: &'static str, error: serde_json::Error) -> Error {
             error.line(),
             error.column()
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn reddit_oauth_uses_only_the_api_origin_and_never_mixes_cookie_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("reddit.cookies.txt"), "invalid cookie").unwrap();
+        let request = reddit_request(
+            dir.path(),
+            " rust & c++ ",
+            3,
+            Some(OsStr::new("token-sentinel")),
+            Some(OsStr::new("demo_user")),
+        )
+        .unwrap();
+        assert_eq!(
+            request.url.as_str(),
+            "https://oauth.reddit.com/search?raw_json=1&q=rust+%26+c%2B%2B&limit=3"
+        );
+        assert_eq!(request.headers[AUTHORIZATION], "Bearer token-sentinel");
+        assert!(request.headers[AUTHORIZATION].is_sensitive());
+        assert!(!request.headers.contains_key(COOKIE));
+        assert!(request.headers[USER_AGENT]
+            .to_str()
+            .unwrap()
+            .ends_with("(by /u/demo_user)"));
+        assert!(!format!("{request:?} {:?}", request.headers).contains("token-sentinel"));
+    }
+
+    #[test]
+    fn invalid_reddit_credentials_cannot_fall_back_or_inject_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        for (token, user) in [
+            ("", "demo"),
+            ("token-sentinel\r\nX-Fake: 1", "demo"),
+            ("token-sentinel", "bad\nuser"),
+        ] {
+            let err = reddit_request(
+                dir.path(),
+                "rust",
+                3,
+                Some(OsStr::new(token)),
+                Some(OsStr::new(user)),
+            )
+            .unwrap_err();
+            assert!(matches!(err, Error::InvalidInput(_)));
+            assert!(!err.to_string().contains("token-sentinel"));
+        }
+    }
+
+    #[test]
+    fn reddit_public_denial_is_actionable_and_distinct_from_rate_limiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let request = reddit_request(dir.path(), "rust", 3, None, None).unwrap();
+        assert_eq!(request.url.host_str(), Some("www.reddit.com"));
+        assert!(!request.headers.contains_key(AUTHORIZATION));
+        let body = "<html>You've been blocked by Network Security. secret-sentinel</html>";
+        let err = parse_reddit_page(403, &request.url, body, "rust", 3).unwrap_err();
+        assert!(matches!(err, Error::Authentication(_)));
+        assert!(err.to_string().contains("network security"));
+        assert!(err.to_string().contains("setup reddit"));
+        assert!(!err.to_string().contains("secret-sentinel"));
+        assert!(matches!(
+            parse_reddit_page(429, &request.url, body, "rust", 3),
+            Err(Error::RateLimited { .. })
+        ));
+        assert!(matches!(
+            parse_reddit_page(503, &request.url, body, "rust", 3),
+            Err(Error::HttpStatus { status: 503, .. })
+        ));
     }
 }
