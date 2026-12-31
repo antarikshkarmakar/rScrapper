@@ -1,3 +1,5 @@
+use crate::markdown::{html_to_markdown_with_options, MarkdownOptions};
+use crate::{Error, Result};
 use std::fmt;
 use url::Url;
 
@@ -28,6 +30,35 @@ pub struct Page {
     pub html: String,
     /// Transport used for the final response.
     pub via: FetchVia,
+}
+
+impl Page {
+    /// Whether this document is declared as HTML or XHTML.
+    pub fn is_html(&self) -> bool {
+        self.content_type.as_deref().is_some_and(|content_type| {
+            let media_type = content_type.split(';').next().unwrap_or_default().trim();
+            media_type.eq_ignore_ascii_case("text/html")
+                || media_type.eq_ignore_ascii_case("application/xhtml+xml")
+        })
+    }
+
+    /// Render HTML as Markdown and preserve other decoded text verbatim.
+    /// The same Unicode scalar limit applies to both paths.
+    pub fn render_markdown(&self, max_chars: usize) -> Result<String> {
+        if self.is_html() {
+            return html_to_markdown_with_options(
+                &self.html,
+                &MarkdownOptions {
+                    base_url: Some(self.url.clone()),
+                    max_chars,
+                },
+            );
+        }
+        if self.html.chars().nth(max_chars).is_some() {
+            return Err(Error::BodyLimit { limit: max_chars });
+        }
+        Ok(self.html.clone())
+    }
 }
 
 impl fmt::Debug for Page {

@@ -26,6 +26,42 @@ struct Rule {
     path: String,
 }
 
+impl Rule {
+    // Match ordered literal spans without backtracking. Reserve the final
+    // span for an anchored match so an earlier occurrence cannot consume it.
+    fn matches(&self, target: &str) -> bool {
+        let anchored = self.path.strip_suffix('$');
+        let pattern = anchored.unwrap_or(&self.path);
+        let Some((prefix, rest)) = pattern.split_once('*') else {
+            return if anchored.is_some() {
+                target == pattern
+            } else {
+                target.starts_with(pattern)
+            };
+        };
+        let Some(mut remaining) = target.strip_prefix(prefix) else {
+            return false;
+        };
+        let middle = if anchored.is_some() {
+            let (middle, suffix) = rest.rsplit_once('*').unwrap_or(("", rest));
+            let Some(before_suffix) = remaining.strip_suffix(suffix) else {
+                return false;
+            };
+            remaining = before_suffix;
+            middle
+        } else {
+            rest
+        };
+        for span in middle.split('*').filter(|span| !span.is_empty()) {
+            let Some((_, after)) = remaining.split_once(span) else {
+                return false;
+            };
+            remaining = after;
+        }
+        true
+    }
+}
+
 #[derive(Default)]
 struct Group {
     agents: Vec<String>,
@@ -62,12 +98,14 @@ impl RobotsPolicy {
         policy
     }
 
-    /// Apply longest-prefix precedence, with Allow winning an equal-length tie.
+    /// Match RFC 9309 wildcards and end anchors, with Allow winning a length tie.
     pub fn allows(&self, url: &Url) -> bool {
-        let path_and_query = normalize_octets(&url[Position::BeforePath..Position::AfterQuery]);
+        let path_and_query = normalize_octets(&url[Position::BeforePath..Position::AfterQuery])
+            .replace('*', "%2A")
+            .replace('$', "%24");
         self.rules
             .iter()
-            .filter(|rule| path_and_query.starts_with(&rule.path))
+            .filter(|rule| rule.matches(&path_and_query))
             .max_by(|left, right| {
                 left.path
                     .len()
@@ -124,9 +162,14 @@ fn parse_groups(contents: &str) -> Vec<Group> {
             "allow" | "disallow" if !current.agents.is_empty() => {
                 has_directives = true;
                 if !value.is_empty() {
+                    let mut path = normalize_octets(value.strip_suffix('$').unwrap_or(value))
+                        .replace('$', "%24");
+                    if value.ends_with('$') {
+                        path.push('$');
+                    }
                     current.rules.push(Rule {
                         allow: field == "allow",
-                        path: normalize_octets(value),
+                        path,
                     });
                 }
             }

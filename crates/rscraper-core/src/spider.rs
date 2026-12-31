@@ -8,7 +8,7 @@ use crate::urlnorm::{
 };
 use crate::{Error, FetchClient, FetchRequest, FetchStep, Result, RobotsFetchStep};
 use futures_util::stream::{BoxStream, FuturesUnordered};
-use futures_util::{Stream, StreamExt};
+use futures_util::{Stream, StreamExt, TryStreamExt};
 use reqwest::header::{HeaderValue, USER_AGENT};
 use scraper::{Html, Selector};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -177,6 +177,14 @@ pub struct Crawler {
     fetch: FetchClient,
 }
 
+/// A crawl result retaining the transport metadata needed for MIME-aware rendering.
+pub struct CrawledPage {
+    /// The complete fetched page with its normalized final URL.
+    pub page: Page,
+    /// Unique eligible links discovered on the page.
+    pub links: Vec<Url>,
+}
+
 impl Crawler {
     /// Build a crawler around one reusable, policy-enforcing transport.
     pub fn new(fetch: FetchClient) -> Self {
@@ -196,21 +204,46 @@ impl Crawler {
     /// skipped. Dropping the returned stream cancels scheduler work.
     pub fn stream(
         &self,
-        mut config: CrawlConfig,
+        config: CrawlConfig,
     ) -> Result<(
         BoxStream<'static, Result<CrawlResult>>,
         CrawlControl,
         Arc<CrawlStats>,
     )> {
-        validate_config(&config)?;
+        let (stream, control, stats) = self.stream_pages(config)?;
+        let results = stream.map_ok(|CrawledPage { page, links }| CrawlResult {
+            url: page.url,
+            status: page.status,
+            html: page.html,
+            links,
+        });
+        Ok((results.boxed(), control, stats))
+    }
+
+    /// Check crawl policy and configuration before reserving capacity or starting I/O.
+    pub fn preflight(&self, config: &CrawlConfig) -> Result<()> {
+        validate_config(config)?;
         self.fetch.request_deadline()?;
-        config.start_url = normalize_url(&config.start_url)?;
-        let mut preflight = crawler_request(&config.start_url)?;
+        let mut preflight = crawler_request(&normalize_url(&config.start_url)?)?;
         self.fetch.preflight_request(&preflight)?;
         for proxy in &config.proxies {
             preflight.proxy = Some(proxy.clone());
             self.fetch.preflight_request(&preflight)?;
         }
+        Ok(())
+    }
+
+    /// Like [`Self::stream`], retaining content type and transport metadata.
+    pub fn stream_pages(
+        &self,
+        mut config: CrawlConfig,
+    ) -> Result<(
+        BoxStream<'static, Result<CrawledPage>>,
+        CrawlControl,
+        Arc<CrawlStats>,
+    )> {
+        self.preflight(&config)?;
+        config.start_url = normalize_url(&config.start_url)?;
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|_| Error::InvalidInput("crawler requires a Tokio runtime".into()))?;
 
@@ -233,7 +266,7 @@ impl Crawler {
         );
         runtime.spawn(scheduler.run());
 
-        let stream: BoxStream<'static, Result<CrawlResult>> = Box::pin(CrawlReceiver {
+        let stream: BoxStream<'static, Result<CrawledPage>> = Box::pin(CrawlReceiver {
             receiver,
             cancellation,
         });
@@ -242,12 +275,12 @@ impl Crawler {
 }
 
 struct CrawlReceiver {
-    receiver: mpsc::Receiver<Result<CrawlResult>>,
+    receiver: mpsc::Receiver<Result<CrawledPage>>,
     cancellation: CancellationToken,
 }
 
 impl Stream for CrawlReceiver {
-    type Item = Result<CrawlResult>;
+    type Item = Result<CrawledPage>;
 
     fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         self.receiver.poll_recv(context)
@@ -361,7 +394,7 @@ struct Scheduler {
     stats: Arc<CrawlStats>,
     cancellation: CancellationToken,
     pause: watch::Receiver<bool>,
-    output: mpsc::Sender<Result<CrawlResult>>,
+    output: mpsc::Sender<Result<CrawledPage>>,
     frontier: VecDeque<FrontierItem>,
     pending_discoveries: VecDeque<Url>,
     seen: HashSet<Url>,
@@ -380,7 +413,7 @@ impl Scheduler {
         stats: Arc<CrawlStats>,
         cancellation: CancellationToken,
         pause: watch::Receiver<bool>,
-        output: mpsc::Sender<Result<CrawlResult>>,
+        output: mpsc::Sender<Result<CrawledPage>>,
     ) -> Self {
         let start_url = config.start_url.clone();
         let owned_start = start_url.clone();
@@ -979,10 +1012,11 @@ impl Scheduler {
         } else {
             Vec::new()
         };
-        self.emit(Ok(CrawlResult {
-            url: final_url,
-            status: page.status,
-            html: page.html,
+        self.emit(Ok(CrawledPage {
+            page: Page {
+                url: final_url,
+                ..page
+            },
             links,
         }))
         .await
@@ -1197,7 +1231,7 @@ impl Scheduler {
         })
     }
 
-    async fn emit(&mut self, item: Result<CrawlResult>) -> bool {
+    async fn emit(&mut self, item: Result<CrawledPage>) -> bool {
         let sent = tokio::select! {
             biased;
             _ = self.cancellation.cancelled() => false,
@@ -1252,12 +1286,7 @@ fn min_instant(current: Option<Instant>, candidate: Option<Instant>) -> Option<I
 }
 
 fn page_can_contribute_links(page: &Page) -> bool {
-    (200..300).contains(&page.status)
-        && page.content_type.as_deref().is_some_and(|content_type| {
-            let media_type = content_type.split(';').next().unwrap_or_default().trim();
-            media_type.eq_ignore_ascii_case("text/html")
-                || media_type.eq_ignore_ascii_case("application/xhtml+xml")
-        })
+    (200..300).contains(&page.status) && page.is_html()
 }
 
 fn validate_config(config: &CrawlConfig) -> Result<()> {
@@ -1271,7 +1300,6 @@ fn validate_config(config: &CrawlConfig) -> Result<()> {
             "concurrency must be between 1 and {MAX_CONCURRENCY}"
         )));
     }
-    normalize_url(&config.start_url)?;
     if is_destructive_url(&config.start_url) {
         return Err(Error::Policy(
             "destructive crawl start URL is not permitted".into(),

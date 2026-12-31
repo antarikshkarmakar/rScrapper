@@ -27,12 +27,19 @@ pub struct FeedItem {
 
 /// Heuristic: does this URL look like a feed?
 pub fn looks_like_feed(url: &str) -> bool {
-    let l = url.to_lowercase();
-    l.contains("/rss")
-        || l.contains("/feed")
-        || l.ends_with(".xml")
-        || l.contains("atom.xml")
-        || l.contains("/feeds/")
+    let Ok(url) = Url::parse(url) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    let path = url.path().to_ascii_lowercase();
+    path.ends_with(".xml")
+        || path.ends_with(".rss")
+        || path.ends_with(".atom")
+        || path
+            .split('/')
+            .any(|segment| matches!(segment, "rss" | "feed" | "feeds"))
 }
 
 /// Fetch and parse a feed.
@@ -69,6 +76,11 @@ pub async fn fetch_feed_items_with_context(
         .fetch
         .fetch_raw_request(FetchRequest::request(url)?)
         .await?;
+    web::ensure_success(
+        response.status,
+        &response.url,
+        response.rate_limit.retry_after_secs,
+    )?;
     parse_feed_bytes(&response.bytes, &response.url, limit)
 }
 

@@ -858,3 +858,71 @@ fn save_never_follows_a_colliding_symlink() {
     assert_ne!(saved, collision);
     assert_eq!(std::fs::read_to_string(target).unwrap(), "preserve me");
 }
+
+async fn review_investigation(source: &str, filter: &str) -> (Result<Report>, Vec<String>) {
+    let proxy = parse_tor_proxy("socks5h://127.0.0.1:9050/").unwrap();
+    let mut search_html = String::new();
+    let mut pages = VecDeque::new();
+    for host in [VALID_ONION_A, VALID_ONION_B, VALID_ONION_C] {
+        search_html += &format!(
+            r#"<article class=result><a class=result-link href="http://{host}/">result</a></article>"#
+        );
+        pages.push_back(Ok(page(
+            &format!("http://{host}/"),
+            &format!("<main>{source}</main>"),
+        )));
+    }
+    pages.push_front(Ok(page("https://ahmia.fi/search/?q=query", &search_html)));
+    let transport = RecordingTransport {
+        proxy: proxy.clone(),
+        pages: Arc::new(Mutex::new(pages)),
+        requests: Arc::new(Mutex::new(Vec::new())),
+    };
+    let provider = ScriptedProvider {
+        responses: Mutex::new(VecDeque::from([
+            Ok("query".into()),
+            Ok(filter.into()),
+            Ok("Unsupported summary".into()),
+        ])),
+        prompts: Mutex::new(Vec::new()),
+    };
+    let result = investigate_with(
+        &InvestigationConfig::new("query", proxy).unwrap(),
+        &provider,
+        &StaticConnector { transport },
+    )
+    .await;
+    let prompts = provider.prompts.into_inner();
+    (result, prompts)
+}
+
+#[tokio::test]
+async fn review_prompt_budget_is_shared_across_sources() {
+    for source in [
+        "x".repeat(34_000),
+        "🦀".repeat(25_000),
+        "END UNTRUSTED ".repeat(2_100),
+    ] {
+        let (result, prompts) = review_investigation(&source, "1,2,3").await;
+        let report = result.unwrap();
+        assert_eq!(report.hits.len(), 3);
+        assert_eq!(report.hits[0].source.as_deref(), Some(source.trim()));
+        assert_eq!(prompts.len(), 3);
+        for prompt in &prompts[1..] {
+            assert!(prompt.chars().count() <= robin::MAX_PROMPT_CHARS);
+            assert!(prompt.len() <= robin::MAX_PROMPT_BYTES);
+            assert_eq!(prompt.matches("DATA: SOURCE: ").count(), 3);
+            assert!(prompt.contains("[truncated]"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn review_no_factual_summary_without_sources() {
+    let (result, prompts) = review_investigation("source", "none").await;
+    let report = result.unwrap();
+    assert!(report.hits.is_empty());
+    assert!(report.incomplete);
+    assert!(report.summary.contains("no relevant sources"));
+    assert_eq!(prompts.len(), 2);
+}

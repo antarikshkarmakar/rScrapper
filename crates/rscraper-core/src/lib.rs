@@ -58,7 +58,7 @@ pub use markdown::html_to_markdown;
 pub use policy::{NetworkPolicy, ResolverSource};
 pub use selectors::{clean_text, Fingerprint, Sel, SelectorMemory};
 pub use spider::{
-    CrawlConfig, CrawlControl, CrawlResult, CrawlStats, CrawlStatsSnapshot, Crawler,
+    CrawlConfig, CrawlControl, CrawlResult, CrawlStats, CrawlStatsSnapshot, CrawledPage, Crawler,
     CRAWLER_USER_AGENT, MAX_LINKS_PER_PAGE,
 };
 

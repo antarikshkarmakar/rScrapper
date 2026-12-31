@@ -594,16 +594,23 @@ impl FetchClient {
     }
 
     async fn fetch_auto(&self, request: FetchRequest) -> Result<Page> {
+        let deadline = self.request_deadline()?;
         let page = self.fetch_http(request.clone()).await?;
-        if !page_is_render_eligible(&page) || !looks_like_javascript_shell(&page.html) {
-            return Ok(page);
-        }
         let Some(browser) = &self.inner.browser else {
             return Ok(page);
         };
-        match browser.render(&request, &self.inner.limits).await {
-            Ok(rendered) => Ok(rendered),
-            Err(_) => Ok(page),
+        if !page_is_render_eligible(&page) || !looks_like_javascript_shell(&page.html) {
+            return Ok(page);
+        }
+        let mut limits = self.inner.limits.clone();
+        limits.request_timeout = deadline.saturating_duration_since(Instant::now());
+        if limits.request_timeout.is_zero() {
+            return Ok(page);
+        }
+        limits.connect_timeout = limits.connect_timeout.min(limits.request_timeout);
+        match tokio::time::timeout_at(deadline, browser.render(&request, &limits)).await {
+            Ok(Ok(rendered)) => Ok(rendered),
+            Ok(Err(_)) | Err(_) => Ok(page),
         }
     }
 
@@ -913,12 +920,7 @@ fn ensure_deadline_ready(deadline: Instant) -> Result<()> {
 }
 
 fn page_is_render_eligible(page: &Page) -> bool {
-    (200..300).contains(&page.status)
-        && page.content_type.as_deref().is_some_and(|content_type| {
-            let media_type = content_type.split(';').next().unwrap_or_default().trim();
-            media_type.eq_ignore_ascii_case("text/html")
-                || media_type.eq_ignore_ascii_case("application/xhtml+xml")
-        })
+    (200..300).contains(&page.status) && page.is_html()
 }
 
 fn build_transport(

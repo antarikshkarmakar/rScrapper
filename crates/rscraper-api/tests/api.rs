@@ -1513,3 +1513,53 @@ impl Drop for TestServer {
 fn _assert_send_future<T: Future + Send>(future: T) -> T {
     future
 }
+
+#[tokio::test]
+async fn review_crawl_preserves_plain_text() {
+    let server = TestServer::spawn(|target| match target {
+        "/robots.txt" => TestResponse::text(404, "missing"),
+        _ => TestResponse::text(200, "Use <widget> here.\nSecond line."),
+    })
+    .await;
+    let response = router(state(local_context(), None, 1))
+        .oneshot(json_request(
+            Method::POST,
+            "/crawl",
+            json!({"start_url": server.url("/")}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(response).await["pages"][0]["markdown"],
+        "Use <widget> here.\nSecond line."
+    );
+}
+
+#[tokio::test]
+async fn review_invalid_start_is_rejected_even_when_busy() {
+    let response = router(state(public_context(), None, 0))
+        .oneshot(json_request(
+            Method::POST,
+            "/crawl",
+            json!({"start_url":"https://example.org/logout"}),
+        ))
+        .await
+        .unwrap();
+    assert_error(response, StatusCode::BAD_REQUEST, "invalid_request").await;
+}
+
+#[tokio::test]
+async fn review_only_objects_are_valid_operation_payloads() {
+    for (path, payload) in [
+        ("/scrape", json!(["https://example.org"])),
+        ("/search", json!(["sample", 5, false])),
+        ("/crawl", json!(["https://example.org", 1, 1])),
+    ] {
+        let response = router(state(public_context(), None, 0))
+            .oneshot(json_request(Method::POST, path, payload))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+    }
+}

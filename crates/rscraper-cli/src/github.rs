@@ -86,8 +86,8 @@ pub fn validate_owner_repo(owner_repo: &str) -> Result<(&str, &str)> {
     let mut segments = owner_repo.split('/');
     let owner = segments.next().unwrap_or_default();
     let repo = segments.next().unwrap_or_default();
-    if owner.is_empty()
-        || repo.is_empty()
+    if matches!(owner, "" | "." | "..")
+        || matches!(repo, "" | "." | "..")
         || segments.next().is_some()
         || !owner.chars().all(valid_repo_component)
         || !repo.chars().all(valid_repo_component)

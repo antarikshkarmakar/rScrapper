@@ -18,8 +18,8 @@ use axum::Router;
 use futures_util::StreamExt;
 use rscraper_cli::context::AppContext;
 use rscraper_cli::web::{self, SearchEndpoints, DEFAULT_SEARCH_RESULTS};
-use rscraper_core::markdown::{html_to_markdown_with_options, MarkdownOptions};
-use rscraper_core::{CrawlConfig, Crawler, Error, FetchRequest};
+use rscraper_core::{CrawlConfig, Crawler, Error, FetchRequest, Page};
+use serde::de::{value::MapAccessDeserializer, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::ffi::OsString;
@@ -296,9 +296,9 @@ async fn health() -> Response {
 
 async fn scrape(
     State(runtime): State<RuntimeState>,
-    payload: Result<Json<ScrapeRequest>, JsonRejection>,
+    payload: Result<Json<Object<ScrapeRequest>>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let request = extract_json(payload)?.0;
+    let request = extract_json(payload)?;
     let url = request.url.ok_or_else(ApiError::invalid_request)?;
     let preflight = FetchRequest::auto(&url).map_err(ApiError::from_core)?;
     runtime
@@ -316,9 +316,9 @@ async fn scrape(
 
 async fn search(
     State(runtime): State<RuntimeState>,
-    payload: Result<Json<SearchRequest>, JsonRejection>,
+    payload: Result<Json<Object<SearchRequest>>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let request = extract_json(payload)?.0;
+    let request = extract_json(payload)?;
     let query = request.query.ok_or_else(ApiError::invalid_request)?;
     web::validate_search_input(&query, request.n).map_err(ApiError::from_core)?;
     let _permit = acquire_operation(&runtime.api)?;
@@ -336,9 +336,9 @@ async fn search(
 
 async fn crawl(
     State(runtime): State<RuntimeState>,
-    payload: Result<Json<CrawlRequest>, JsonRejection>,
+    payload: Result<Json<Object<CrawlRequest>>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let request = extract_json(payload)?.0;
+    let request = extract_json(payload)?;
     if !(1..=MAX_CRAWL_PAGES).contains(&request.max_pages)
         || !(1..=MAX_CRAWL_CONCURRENCY).contains(&request.concurrency)
     {
@@ -346,13 +346,6 @@ async fn crawl(
     }
     let start_url_text = request.start_url.ok_or_else(ApiError::invalid_request)?;
     let start_url = Url::parse(&start_url_text).map_err(|_| ApiError::invalid_request())?;
-    let preflight = FetchRequest::request(&start_url_text).map_err(ApiError::from_core)?;
-    runtime
-        .api
-        .context
-        .fetch
-        .preflight_request(&preflight)
-        .map_err(ApiError::from_core)?;
     let config = CrawlConfig {
         start_url,
         max_pages: request.max_pages,
@@ -363,14 +356,15 @@ async fn crawl(
         minimum_delay: Duration::ZERO,
         proxies: Vec::new(),
     };
+    let crawler = Crawler::new(runtime.api.context.fetch.clone());
+    crawler.preflight(&config).map_err(ApiError::from_core)?;
     let _permit = acquire_operation(&runtime.api)?;
-    let (mut stream, _control, _stats) = Crawler::new(runtime.api.context.fetch.clone())
-        .stream(config)
-        .map_err(ApiError::from_core)?;
+    let (mut stream, _control, _stats) =
+        crawler.stream_pages(config).map_err(ApiError::from_core)?;
     let mut pages = Vec::with_capacity(request.max_pages);
     let mut remaining_markdown_bytes = MAX_RESPONSE_BYTES;
     while let Some(result) = stream.next().await {
-        let page = result.map_err(ApiError::from_core)?;
+        let page = result.map_err(ApiError::from_core)?.page;
         let markdown = render_crawl_markdown(
             &page,
             runtime.api.context.fetch.limits().max_output_chars,
@@ -392,7 +386,7 @@ async fn crawl(
 }
 
 fn render_crawl_markdown(
-    page: &rscraper_core::CrawlResult,
+    page: &Page,
     per_page_max_chars: usize,
     remaining_markdown_bytes: usize,
 ) -> Result<String, ApiError> {
@@ -405,13 +399,7 @@ fn render_crawl_markdown(
 
     let aggregate_budget_is_tighter = remaining_markdown_bytes <= per_page_max_chars;
     let render_max_chars = per_page_max_chars.min(remaining_markdown_bytes.saturating_add(1));
-    let markdown = match html_to_markdown_with_options(
-        &page.html,
-        &MarkdownOptions {
-            base_url: Some(page.url.clone()),
-            max_chars: render_max_chars,
-        },
-    ) {
+    let markdown = match page.render_markdown(render_max_chars) {
         Ok(markdown) => markdown,
         Err(Error::BodyLimit { .. }) if aggregate_budget_is_tighter => {
             return Err(ApiError::response_too_large());
@@ -496,19 +484,43 @@ async fn method_not_allowed() -> Response {
     ApiError::method_not_allowed().into_response()
 }
 
-fn extract_json<T>(payload: Result<Json<T>, JsonRejection>) -> Result<Json<T>, ApiError> {
-    payload.map_err(|rejection| match rejection {
-        JsonRejection::MissingJsonContentType(_) => ApiError::unsupported_media_type(),
-        JsonRejection::JsonSyntaxError(_) => ApiError::invalid_json(),
-        JsonRejection::JsonDataError(_) => ApiError::invalid_json(),
-        JsonRejection::BytesRejection(rejection)
-            if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE =>
-        {
-            ApiError::request_too_large()
+// Struct deserialization also accepts positional arrays. Require an object,
+// forwarding the original map so duplicate and unknown fields still fail.
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
+            type Value = Object<T>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(Object)
+            }
         }
-        JsonRejection::BytesRejection(_) => ApiError::invalid_json(),
-        _ => ApiError::invalid_json(),
-    })
+        deserializer.deserialize_map(ObjectVisitor(std::marker::PhantomData))
+    }
+}
+
+fn extract_json<T>(payload: Result<Json<Object<T>>, JsonRejection>) -> Result<T, ApiError> {
+    payload
+        .map(|Json(Object(value))| value)
+        .map_err(|rejection| match rejection {
+            JsonRejection::MissingJsonContentType(_) => ApiError::unsupported_media_type(),
+            JsonRejection::JsonSyntaxError(_) => ApiError::invalid_json(),
+            JsonRejection::JsonDataError(_) => ApiError::invalid_json(),
+            JsonRejection::BytesRejection(rejection)
+                if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE =>
+            {
+                ApiError::request_too_large()
+            }
+            JsonRejection::BytesRejection(_) => ApiError::invalid_json(),
+            _ => ApiError::invalid_json(),
+        })
 }
 
 fn bounded_json<T: Serialize>(status: StatusCode, value: &T) -> Result<Response, ApiError> {
@@ -748,12 +760,13 @@ mod tests {
     use axum::http::Request as HttpRequest;
     use tower::ServiceExt;
 
-    fn crawl_result(status: u16, html: &str) -> rscraper_core::CrawlResult {
-        rscraper_core::CrawlResult {
+    fn crawl_result(status: u16, html: &str) -> Page {
+        Page {
             url: Url::parse("https://example.com/page").unwrap(),
             status,
             html: html.to_owned(),
-            links: Vec::new(),
+            content_type: Some("text/html".into()),
+            via: rscraper_core::FetchVia::Test,
         }
     }
 

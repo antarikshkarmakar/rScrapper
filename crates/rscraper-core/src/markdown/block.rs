@@ -1261,12 +1261,13 @@ impl<'a> OwnedRowCursor<'a> {
                 "tr" => {
                     #[cfg(test)]
                     super::record_table_metadata_row_visit();
-                    if !skip(&child) {
-                        return Some(RowMetadata {
-                            row: child,
-                            section: RowSection::Direct,
-                        });
+                    if skip(&child) {
+                        continue;
                     }
+                    return Some(RowMetadata {
+                        row: child,
+                        section: RowSection::Direct,
+                    });
                 }
                 "thead" | "tbody" | "tfoot" if !skip(&child) => {
                     self.section = match child.value().name() {

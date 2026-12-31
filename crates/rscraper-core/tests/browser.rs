@@ -1484,3 +1484,57 @@ async fn tor_target_wide_policy_blocks_alternate_targets_and_private_egress() {
     );
     origin_task.abort();
 }
+
+struct SlowReviewRenderer;
+#[async_trait::async_trait]
+impl BrowserBackend for SlowReviewRenderer {
+    async fn render(&self, request: &FetchRequest, limits: &OperationLimits) -> Result<Page> {
+        let delay = Duration::from_millis(250);
+        if limits.request_timeout < delay {
+            return Err(Error::Timeout {
+                operation: "request",
+            });
+        }
+        tokio::time::sleep(delay).await;
+        Ok(Page {
+            url: request.url.clone(),
+            status: 200,
+            content_type: Some("text/html".into()),
+            html: "<main>too late</main>".into(),
+            via: FetchVia::Browser,
+        })
+    }
+}
+
+#[tokio::test]
+async fn review_auto_uses_one_deadline_and_keeps_http_fallback() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let fixture = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = stream.read(&mut [0u8; 2048]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let response = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n",
+            "Content-Length: 13\r\nConnection: close\r\n\r\n<body></body>"
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+    });
+    let limits = OperationLimits {
+        connect_timeout: Duration::from_millis(250),
+        request_timeout: Duration::from_millis(350),
+        ..Default::default()
+    };
+    let client = FetchClient::builder()
+        .policy(NetworkPolicy::AllowPrivate)
+        .limits(limits)
+        .browser(Arc::new(SlowReviewRenderer))
+        .build()
+        .unwrap();
+    let page = client
+        .fetch_request(FetchRequest::auto(&url).unwrap())
+        .await
+        .unwrap();
+    fixture.await.unwrap();
+    assert_eq!(page.via, FetchVia::Request);
+}

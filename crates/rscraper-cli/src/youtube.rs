@@ -50,16 +50,36 @@ pub fn extract_video_id(input: &str) -> Option<String> {
     if is_valid_video_id(t) {
         return Some(t.to_string());
     }
-    for pat in ["v=", "youtu.be/", "/embed/", "/shorts/"] {
-        if let Some(pos) = t.find(pat) {
-            let rest = &t[pos + pat.len()..];
-            let id: String = rest.chars().take_while(|c| is_video_id_char(*c)).collect();
-            if is_valid_video_id(&id) {
-                return Some(id);
-            }
-        }
+    let url = Url::parse(t)
+        .or_else(|_| Url::parse(&format!("https://{t}")))
+        .ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
     }
-    None
+    let host = url.host_str()?.trim_end_matches('.');
+    let path = url.path().trim_end_matches('/');
+    let id = match host {
+        "youtu.be" | "www.youtu.be" => path.strip_prefix('/')?,
+        "youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com"
+            if path == "/watch" =>
+        {
+            return url
+                .query_pairs()
+                .find(|(name, _)| name == "v")
+                .filter(|(_, value)| is_valid_video_id(value))
+                .map(|(_, value)| value.into_owned());
+        }
+        "youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com" => path
+            .strip_prefix("/embed/")
+            .or_else(|| path.strip_prefix("/shorts/"))
+            .or_else(|| path.strip_prefix("/live/"))?,
+        "youtube-nocookie.com" | "www.youtube-nocookie.com" => path.strip_prefix("/embed/")?,
+        _ => return None,
+    };
+    is_valid_video_id(id).then(|| id.to_owned())
 }
 
 /// Fetch subtitles/transcript for a video. Tries the watch page's caption track,
@@ -78,10 +98,11 @@ pub async fn subs_with_context(context: &AppContext, video: &str, json_out: bool
         .fetch
         .fetch_request(FetchRequest::request(&watch)?)
         .await?;
+    web::ensure_success(page.status, &page.url, None)?;
 
     if let Ok(tracks) = parse_caption_tracks(&page.html) {
         if let Some(track) = select_caption_track(&tracks, None) {
-            let transcript = fetch_transcript(context, track).await.unwrap_or_default();
+            let transcript = fetch_transcript(context, track).await?;
             if !transcript.is_empty() {
                 return web::emit(
                     json_out,
@@ -100,14 +121,13 @@ pub async fn subs_with_context(context: &AppContext, video: &str, json_out: bool
             name: lang.to_string(),
             is_generated: false,
         };
-        if let Ok(t) = fetch_transcript(context, &track).await {
-            if !t.is_empty() {
-                return web::emit(
-                    json_out,
-                    &json!({ "video": id, "url": watch, "subtitles": t }),
-                    &t,
-                );
-            }
+        let transcript = fetch_transcript(context, &track).await?;
+        if !transcript.is_empty() {
+            return web::emit(
+                json_out,
+                &json!({ "video": id, "url": watch, "subtitles": transcript }),
+                &transcript,
+            );
         }
     }
 
@@ -121,6 +141,15 @@ async fn fetch_transcript(context: &AppContext, track: &CaptionTrack) -> CoreRes
     let mut request = FetchRequest::request(json3_url.as_str())?;
     request.host_restriction = Some(caption_host_restriction()?);
     let response = context.fetch.fetch_raw_request(request).await?;
+    parse_transcript_response(&response)
+}
+
+fn parse_transcript_response(response: &rscraper_core::RawResponse) -> CoreResult<String> {
+    web::ensure_success(
+        response.status,
+        &response.url,
+        response.rate_limit.retry_after_secs,
+    )?;
     parse_json3_captions(&response.bytes).or_else(|_| parse_xml_captions(&response.bytes))
 }
 
@@ -142,6 +171,7 @@ pub async fn search_with_context(
         .fetch
         .fetch_request(FetchRequest::request(url.as_str())?)
         .await?;
+    web::ensure_success(page.status, &page.url, None)?;
     let results = parse_search_results(&page.html, n)?;
 
     if results.is_empty() {
@@ -1584,6 +1614,30 @@ fn xml_parse_error(error: impl std::fmt::Display) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_caption_errors_take_precedence_over_parseable_content() {
+        let mut response = rscraper_core::RawResponse {
+            url: Url::parse("https://www.youtube.com/api/timedtext").unwrap(),
+            status: 429,
+            content_type: Some("application/json".into()),
+            bytes: include_bytes!("../tests/fixtures/youtube-captions.json3").to_vec(),
+            via: rscraper_core::FetchVia::Test,
+            rate_limit: Default::default(),
+        };
+        response.rate_limit.retry_after_secs = Some(42);
+        assert!(matches!(
+            parse_transcript_response(&response),
+            Err(Error::RateLimited {
+                retry_after_secs: Some(42)
+            })
+        ));
+        response.status = 503;
+        assert!(matches!(
+            parse_transcript_response(&response),
+            Err(Error::HttpStatus { status: 503, .. })
+        ));
+    }
 
     #[test]
     fn repeated_truncated_state_candidates_are_scanned_once() {

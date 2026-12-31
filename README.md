@@ -129,6 +129,9 @@ call. It makes at most three model calls (refine, filter, summarize), retains at
 most five sources, and renders a report capped at one million scalar values.
 Browser rendering, when available, stays on the same host through the same Tor
 egress; there is no direct-network retry. A failed Tor probe stops the workflow.
+Robin shortens source excerpts when necessary to fit the prompt limits and
+records a warning. If filtering retains no sources, Robin skips summarization
+and marks the report incomplete.
 Prompt delimiters, escaping, and warnings reduce accidental instruction mixing,
 but cannot make prompt injection impossible: inspect source text and reports.
 
@@ -171,9 +174,9 @@ Bilibili defaults to 5. CLI parsers enforce their documented maxima.
 | `POST` | `/search` | `{ "query": "…", "n": 5, "scrape": false }` | `n` 1–20 |
 | `POST` | `/crawl` | `{ "start_url": "https://…", "max_pages": 20, "concurrency": 4 }` | pages 1–100; concurrency 1–16 |
 
-JSON objects reject unknown fields. Errors are bounded JSON with stable error
-codes; request validation and policy preflight happen before operation permits
-are consumed.
+Operation bodies must be JSON objects. Arrays and unknown fields are rejected.
+Errors are bounded JSON with stable error codes. Request validation and policy
+preflight happen before operation permits are consumed.
 
 ### `rscraper-mcp` and `robin`
 
@@ -207,6 +210,10 @@ must be owner-only regular files, mode `0600`, and not symlinks. Cookie jars are
 redacted in diagnostics. The implementation selects cookie files only for the
 corresponding platform adapter; review adapter behavior before supplying any
 credential material.
+
+Page reads and crawls convert HTML and XHTML to Markdown. Other supported text
+formats, including JSON, retain their decoded contents under the same output limit.
+Auto mode shares one deadline across HTTP and browser fallback.
 
 Core defaults are a 10-second connect timeout, a 30-second complete-request
 deadline, a 5 MiB response-body cap, a 1,000,000-scalar rendered-output cap, and
@@ -247,6 +254,12 @@ Markdown, and platform service contexts. See [MIGRATION.md](MIGRATION.md) for
 compilable examples and every source break.
 
 ## Development and release gates
+
+For a low-disk test run on Linux or WSL, use `bash scripts/test-clean.sh`.
+It runs workspace tests and doctests with debug symbols and incremental
+compilation disabled. It removes its own temporary target directory on success
+or failure while preserving existing build outputs and the shared Cargo cache.
+Set `TMPDIR` to choose a temporary filesystem. Each run rebuilds dependencies.
 
 The deterministic local and CI gate uses only fixtures and loopback servers:
 

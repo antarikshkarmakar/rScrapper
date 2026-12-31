@@ -3,7 +3,6 @@
 use crate::context::AppContext;
 use anyhow::Result as AnyResult;
 use futures_util::{stream, StreamExt};
-use rscraper_core::markdown::{html_to_markdown_with_options, MarkdownOptions};
 use rscraper_core::{truncate_chars, Error, FetchRequest, FetchVia, Result};
 use scraper::{ElementRef, Html, Selector};
 use serde::Serialize;
@@ -76,13 +75,7 @@ pub async fn read_with_max_chars(
     let request = FetchRequest::auto(url)?;
     let page = context.fetch.fetch_request(request).await?;
     ensure_success(page.status, &page.url, None)?;
-    let markdown = html_to_markdown_with_options(
-        &page.html,
-        &MarkdownOptions {
-            base_url: Some(page.url.clone()),
-            max_chars,
-        },
-    )?;
+    let markdown = page.render_markdown(max_chars)?;
     Ok(ReadResponse {
         url: page.url,
         status: page.status,

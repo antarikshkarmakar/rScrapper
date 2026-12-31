@@ -1082,17 +1082,15 @@ pub(super) fn inline_content_kind_for(
                 continue;
             }
             "br" => presence = presence.max(InlineContentKind::SyntaxOnly),
-            "a" => {
-                if purpose == InlineMetadataPurpose::Emission {
-                    if let Some(raw) = child.value().attr("href") {
-                        if destination_is_allowed_with_budget(
-                            raw,
-                            options.base_url.as_ref(),
-                            options.max_chars,
-                            options.max_chars,
-                        )? {
-                            presence = presence.max(InlineContentKind::SyntaxOnly);
-                        }
+            "a" if purpose == InlineMetadataPurpose::Emission => {
+                if let Some(raw) = child.value().attr("href") {
+                    if destination_is_allowed_with_budget(
+                        raw,
+                        options.base_url.as_ref(),
+                        options.max_chars,
+                        options.max_chars,
+                    )? {
+                        presence = presence.max(InlineContentKind::SyntaxOnly);
                     }
                 }
             }

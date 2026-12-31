@@ -2499,3 +2499,38 @@ async fn cancelling_a_converged_landing_reaps_its_single_owner() {
     assert_eq!(stats.snapshot().attempted, 3);
     assert_eq!(stats.snapshot().skipped, 1);
 }
+
+#[test]
+fn review_robots_patterns_respect_wildcards_and_end_anchors() {
+    for (rule, path) in [
+        ("/*.pdf$", "/manual.pdf"),
+        ("/archive$", "/archive"),
+        ("/articles/*/edit", "/articles/12/edit"),
+    ] {
+        let robots = RobotsPolicy::parse(&format!("User-agent: *\nDisallow: {rule}\n"), "rscraper");
+        assert!(
+            !robots.allows(&Url::parse(&format!("https://example.org{path}")).unwrap()),
+            "{rule} should exclude {path}"
+        );
+    }
+    let exact = RobotsPolicy::parse("User-agent: *\nDisallow: /archive$\n", "rscraper");
+    assert!(exact.allows(&Url::parse("https://example.org/archive/2024").unwrap()));
+    let patterns = RobotsPolicy::parse(
+        "User-agent: *\nDisallow: /docs/*.pdf$\nAllow: /docs/free*.pdf$\nDisallow: /literal%2A%24\n",
+        "rscraper",
+    );
+    for (path, allowed) in [
+        ("/docs/.pdf", false),
+        ("/docs/free.pdf", true),
+        ("/docs/paid.pdf?q=1", true),
+        ("/literal*$", false),
+        ("/literal%2A%24", false),
+        ("/literalXYZ", true),
+    ] {
+        assert_eq!(
+            patterns.allows(&Url::parse(&format!("https://example.org{path}")).unwrap()),
+            allowed,
+            "{path}"
+        );
+    }
+}

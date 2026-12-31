@@ -242,10 +242,12 @@ async fn smart_get(
     if let Some(video_id) = youtube::extract_video_id(target) {
         return youtube::subs_with_context(context, &video_id, json_output).await;
     }
-    if is_feed_url(target) || rss::looks_like_feed(target) {
-        return rss::parse_with_context(context, target, json_output).await;
-    }
-    if target.starts_with("http://") || target.starts_with("https://") {
+    if target.split_once(':').is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    }) {
+        if rss::looks_like_feed(target) {
+            return rss::parse_with_context(context, target, json_output).await;
+        }
         let response = web::read(context, target).await?;
         let human = output::render_read(&response);
         return output::emit_value(json_output, &response, &human);
@@ -260,14 +262,6 @@ fn validate_count(value: usize, maximum: usize, name: &str) -> Result<()> {
         return Err(Error::InvalidInput(format!("{name} must be between 1 and {maximum}")).into());
     }
     Ok(())
-}
-
-fn is_feed_url(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    lower.contains("/rss")
-        || lower.contains("/feed")
-        || lower.ends_with(".xml")
-        || lower.contains("atom.xml")
 }
 
 fn print_cheatsheet(json_output: bool) -> Result<()> {
