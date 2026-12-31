@@ -257,8 +257,8 @@ compilable examples and every source break.
 
 For a low-disk test run on Linux or WSL, use `bash scripts/test-clean.sh`.
 It runs workspace tests and doctests with debug symbols and incremental
-compilation disabled. It removes its own temporary target directory on success
-or failure while preserving existing build outputs and the shared Cargo cache.
+compilation disabled. It removes its own Cargo target and test scratch directory
+on success or failure while preserving existing build outputs and the shared Cargo cache.
 Set `TMPDIR` to choose a temporary filesystem. Each run rebuilds dependencies.
 
 The deterministic local and CI gate uses only fixtures and loopback servers:
@@ -278,7 +278,7 @@ cargo +1.88.0 test --workspace --doc --all-features --locked
 Real-Chromium tests are ignored because they launch a local browser:
 
 ```bash
-cargo test -p rscraper-core --all-features browser -- --ignored --nocapture
+cargo test -p rscraper-core --all-features -- --ignored --nocapture --test-threads=1
 ```
 
 Live provider smokes require two explicit gates and may still report a recognized
@@ -287,6 +287,17 @@ provider/layout state:
 ```bash
 RSCRAPER_LIVE_TESTS=1 cargo test -p rscraper-cli --test live_services -- --ignored --nocapture
 ```
+
+To run both groups on Linux or WSL and clean up the temporary Cargo target
+even on failure, put a supported Chromium executable on `PATH` and run
+
+```bash
+RSCRAPER_LIVE_TESTS=1 bash scripts/test-clean.sh --no-fail-fast -- --ignored --nocapture --test-threads=1
+```
+
+Check the output for provider rejections and skips. The authenticated smoke
+only contacts platforms with cookie files in `RSCRAPER_HOME` (default
+`~/.rscraper`). A recognized provider response does not guarantee usable data.
 
 CI never receives provider secrets and does not run ignored or live tests. The
 workspace contains five 0.2.0 packages and requires Rust 1.88 or newer.

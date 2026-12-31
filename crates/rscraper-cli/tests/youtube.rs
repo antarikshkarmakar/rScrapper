@@ -364,6 +364,22 @@ fn json3_captions_join_segments_decode_entities_and_preserve_gaps() {
 }
 
 #[test]
+fn error_documents_and_truncated_xml_are_not_empty_captions() {
+    assert!(parse_json3_captions(br#"{"error":{"code":403}}"#).is_err());
+    assert!(parse_json3_captions(br#"{"events":[]}"#)
+        .unwrap()
+        .is_empty());
+    for body in [
+        "<html><body>Service unavailable</body></html>",
+        "<transcript><text start=\"0\">cut off",
+        "<transcript><text start=\"0\">partial</text>",
+    ] {
+        assert!(parse_xml_captions(body.as_bytes()).is_err(), "{body}");
+    }
+    assert!(parse_xml_captions(b"<transcript/>").unwrap().is_empty());
+}
+
+#[test]
 fn xml_captions_join_text_decode_entities_and_preserve_gaps() {
     let text = parse_xml_captions(include_bytes!("fixtures/youtube-captions.xml")).unwrap();
 
@@ -540,6 +556,63 @@ fn search_results_reject_object_property_colon_decoys_before_real_assignment() {
 
         assert_eq!(results.len(), 1, "decoy {decoy}");
         assert_eq!(results[0].title, "Real Search", "decoy {decoy}");
+    }
+}
+
+#[test]
+fn script_selection_preserves_escaped_bracket_property_names() {
+    let search = one_video_search_object("abc_def-123", "Real Search");
+    let html = format!(r#"<script>window["ytInitial\Data"] = {search};</script>"#);
+    assert_eq!(parse_search_results(&html, 5).unwrap().len(), 1);
+}
+
+#[test]
+fn adjacent_youtube_scripts_do_not_share_javascript_comments_or_strings() {
+    let player = one_track_player_object("en", "English");
+    let search = one_video_search_object("abc_def-123", "Real Search");
+    for prefix in [
+        "<script>// comment</script>",
+        "<script>const broken = '</script>",
+        "<p>What's new</p>",
+    ] {
+        let html = format!(
+            "{prefix}<script>var ytInitialData = {search};</script><script>var ytInitialPlayerResponse = {player};</script>"
+        );
+        assert_eq!(parse_search_results(&html, 5).unwrap().len(), 1);
+        assert_eq!(parse_caption_tracks(&html).unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn normal_youtube_assets_do_not_hide_player_and_search_data() {
+    let html = format!(
+        r#"<style>.grecaptcha-badge {{ visibility: hidden }}</style>
+        <script>var config = {{"SIGNIN_URL":"https://accounts.google.com/ServiceLogin"}};</script>
+        {}"#,
+        include_str!("fixtures/youtube-player.html")
+    );
+    assert_eq!(parse_caption_tracks(&html).unwrap().len(), 3);
+    assert_eq!(parse_search_results(&html, 5).unwrap().len(), 2);
+}
+
+#[test]
+fn youtube_interstitials_take_precedence_over_embedded_data() {
+    for marker in [
+        r#"<form action="https://consent.youtube.com/save"></form>"#,
+        r#"<form action="https://accounts.google.com/ServiceLogin"></form>"#,
+        r#"<div class="g-recaptcha"></div>"#,
+        r#"<form id="captcha-form"></form>"#,
+        "Our systems have detected unusual traffic",
+    ] {
+        let html = format!("{marker}{}", include_str!("fixtures/youtube-player.html"));
+        assert!(matches!(
+            parse_search_results(&html, 5),
+            Err(Error::UpstreamLayout { service: "youtube" })
+        ));
+        assert!(matches!(
+            parse_caption_tracks(&html),
+            Err(Error::UpstreamLayout { service: "youtube" })
+        ));
     }
 }
 

@@ -19,16 +19,47 @@ fn recognized_live_error(error: &anyhow::Error) -> bool {
 }
 
 fn recognized_core_error(error: &Error) -> bool {
-    matches!(
-        error,
-        Error::Authentication(_)
-            | Error::RateLimited { .. }
-            | Error::UpstreamLayout { .. }
-            | Error::HttpStatus {
-                status: 401 | 403 | 429,
-                ..
-            }
-    )
+    match error {
+        Error::Authentication(_) => eprintln!("provider requested authentication"),
+        Error::RateLimited { .. } => eprintln!("provider rate limited the request"),
+        Error::UpstreamLayout { service } => eprintln!("{service} layout unavailable"),
+        Error::HttpStatus {
+            status: status @ (401 | 403 | 429),
+            ..
+        } => {
+            eprintln!("provider returned HTTP {status}");
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn bilibili_search_rejected(error: &Error) -> bool {
+    matches!(error, Error::HttpStatus { status: 412, url }
+        if url.origin().ascii_serialization() == "https://api.bilibili.com"
+            && url.path() == "/x/web-interface/search/type")
+}
+
+#[test]
+fn only_bilibili_search_recognizes_its_http_412_rejection() {
+    let endpoint = "https://api.bilibili.com/x/web-interface/search/type";
+    for (status, url, expected) in [
+        (412, endpoint, true),
+        (503, endpoint, false),
+        (412, "https://api.bilibili.com/other", false),
+        (
+            412,
+            "https://example.org/x/web-interface/search/type",
+            false,
+        ),
+    ] {
+        let error = Error::HttpStatus {
+            status,
+            url: Url::parse(url).unwrap(),
+        };
+        assert_eq!(bilibili_search_rejected(&error), expected);
+        assert!(!recognized_core_error(&error));
+    }
 }
 
 #[tokio::test]
@@ -38,6 +69,11 @@ async fn live_duckduckgo_search_is_structural_or_reports_a_recognized_provider_s
     let context = AppContext::try_default().unwrap();
     match web::search(&context, "rust programming language", 3, false).await {
         Ok(response) => {
+            eprintln!(
+                "received {} results from {}",
+                response.results.len(),
+                response.provider
+            );
             assert!(!response.results.is_empty());
             assert!(response
                 .results
@@ -82,13 +118,15 @@ async fn live_youtube_search_is_non_empty_or_reports_layout_state() {
 
 #[tokio::test]
 #[ignore = "live YouTube captions smoke; requires RSCRAPER_LIVE_TESTS=1"]
-async fn live_youtube_captions_are_non_empty_or_report_layout_state() {
+async fn live_youtube_captions_are_non_empty_or_report_provider_state() {
     require_live_tests();
     let context = AppContext::try_default().unwrap();
     let video =
         std::env::var("RSCRAPER_LIVE_YOUTUBE_VIDEO").unwrap_or_else(|_| "dQw4w9WgXcQ".into());
-    if let Err(error) = youtube::subs_with_context(&context, &video, true).await {
-        assert!(recognized_live_error(&error), "{error}");
+    match youtube::subs_with_context(&context, &video, true).await {
+        Ok(()) => {}
+        Err(error) if error.is::<youtube::CaptionsUnavailable>() => eprintln!("{error}"),
+        Err(error) => assert!(recognized_live_error(&error), "{error}"),
     }
 }
 
@@ -125,7 +163,7 @@ async fn live_reddit_is_structural_or_reports_rate_limit() {
 
 #[tokio::test]
 #[ignore = "live Bilibili smoke; requires RSCRAPER_LIVE_TESTS=1"]
-async fn live_bilibili_is_structural_or_reports_rate_limit() {
+async fn live_bilibili_is_structural_or_reports_provider_rejection() {
     require_live_tests();
     let context = AppContext::try_default().unwrap();
     match social::bilibili(&context, "rust", 3).await {
@@ -135,6 +173,9 @@ async fn live_bilibili_is_structural_or_reports_rate_limit() {
                 .results
                 .iter()
                 .all(|video| !video.title.is_empty() && video.url.has_host()));
+        }
+        Err(error) if bilibili_search_rejected(&error) => {
+            eprintln!("Bilibili rejected the search request (HTTP 412)");
         }
         Err(error) => assert!(recognized_core_error(&error), "{error}"),
     }
@@ -146,19 +187,28 @@ async fn live_configured_authenticated_platforms_are_structural_or_recognized() 
     require_live_tests();
     let context = AppContext::try_default().unwrap();
 
-    if context.config_dir.join("twitter.cookies.txt").exists() {
+    let configured = |platform: &str| {
+        let path = context.config_dir.join(format!("{platform}.cookies.txt"));
+        if path.try_exists().unwrap() {
+            true
+        } else {
+            eprintln!("SKIP: {platform} cookies not configured");
+            false
+        }
+    };
+    if configured("twitter") {
         match social::twitter(&context, Some("rust")).await {
             Ok(response) => assert!(response.count > 0),
             Err(error) => assert!(recognized_core_error(&error), "{error}"),
         }
     }
-    if context.config_dir.join("xiaohongshu.cookies.txt").exists() {
+    if configured("xiaohongshu") {
         match social::xiaohongshu(&context, "rust").await {
             Ok(response) => assert!(response.count > 0),
             Err(error) => assert!(recognized_core_error(&error), "{error}"),
         }
     }
-    if context.config_dir.join("linkedin.cookies.txt").exists() {
+    if configured("linkedin") {
         match social::linkedin(&context, "rust").await {
             Ok(response) => assert!(response.count > 0),
             Err(error) => assert!(recognized_core_error(&error), "{error}"),

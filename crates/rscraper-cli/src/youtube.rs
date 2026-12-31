@@ -89,6 +89,18 @@ pub async fn subs(video: &str, json_out: bool) -> Result<()> {
     subs_with_context(&context, video, json_out).await
 }
 
+/// All available caption requests succeeded but returned no subtitle text.
+#[derive(Debug)]
+pub struct CaptionsUnavailable;
+
+impl std::fmt::Display for CaptionsUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("YouTube returned no subtitle text for this video")
+    }
+}
+
+impl std::error::Error for CaptionsUnavailable {}
+
 pub async fn subs_with_context(context: &AppContext, video: &str, json_out: bool) -> Result<()> {
     let id = extract_video_id(video)
         .ok_or_else(|| anyhow!("could not find a YouTube video ID in `{video}`"))?;
@@ -100,16 +112,15 @@ pub async fn subs_with_context(context: &AppContext, video: &str, json_out: bool
         .await?;
     web::ensure_success(page.status, &page.url, None)?;
 
-    if let Ok(tracks) = parse_caption_tracks(&page.html) {
-        if let Some(track) = select_caption_track(&tracks, None) {
-            let transcript = fetch_transcript(context, track).await?;
-            if !transcript.is_empty() {
-                return web::emit(
-                    json_out,
-                    &json!({ "video": id, "url": watch, "subtitles": transcript }),
-                    &transcript,
-                );
-            }
+    let tracks = available_caption_tracks(&page.html)?;
+    if let Some(track) = select_caption_track(&tracks, None) {
+        let transcript = fetch_transcript(context, track).await?;
+        if !transcript.is_empty() {
+            return web::emit(
+                json_out,
+                &json!({ "video": id, "url": watch, "subtitles": transcript }),
+                &transcript,
+            );
         }
     }
 
@@ -131,9 +142,7 @@ pub async fn subs_with_context(context: &AppContext, video: &str, json_out: bool
         }
     }
 
-    Err(anyhow!(
-        "no subtitles found for `{id}` (the video may have no captions). Try `rscraper youtube search` to confirm the ID."
-    ))
+    Err(CaptionsUnavailable.into())
 }
 
 async fn fetch_transcript(context: &AppContext, track: &CaptionTrack) -> CoreResult<String> {
@@ -150,7 +159,16 @@ fn parse_transcript_response(response: &rscraper_core::RawResponse) -> CoreResul
         &response.url,
         response.rate_limit.retry_after_secs,
     )?;
-    parse_json3_captions(&response.bytes).or_else(|_| parse_xml_captions(&response.bytes))
+    let bytes = response
+        .bytes
+        .strip_prefix(b"\xef\xbb\xbf")
+        .unwrap_or(&response.bytes)
+        .trim_ascii();
+    match bytes.first() {
+        None => Ok(String::new()),
+        Some(b'<') => parse_xml_captions(bytes),
+        _ => parse_json3_captions(bytes),
+    }
 }
 
 /// Search YouTube videos by parsing the embedded page data.
@@ -192,11 +210,27 @@ pub async fn search_with_context(
 }
 
 pub fn parse_caption_tracks(html: &str) -> CoreResult<Vec<CaptionTrack>> {
-    let value = extract_named_json(
+    let tracks = available_caption_tracks(html)?;
+    if tracks.is_empty() {
+        return Err(Error::UpstreamLayout { service: "youtube" });
+    }
+    Ok(tracks)
+}
+
+fn available_caption_tracks(html: &str) -> CoreResult<Vec<CaptionTrack>> {
+    let document = youtube_document(html)?;
+    // Only missing track data permits the language fallback. Propagate
+    // interstitials, malformed tracks and rejected URLs to the caller.
+    let value = match extract_named_json(
         html,
+        &document,
         &["ytInitialPlayerResponse", "playerResponse"],
         value_has_caption_tracks,
-    )?;
+    ) {
+        Ok(value) => value,
+        Err(Error::UpstreamLayout { .. }) => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
     let response: PlayerResponse = serde_json::from_value(value).map_err(json_parse_error)?;
     let raw_tracks = response
         .captions
@@ -226,9 +260,6 @@ pub fn parse_caption_tracks(html: &str) -> CoreResult<Vec<CaptionTrack>> {
         });
     }
 
-    if tracks.is_empty() {
-        return Err(Error::UpstreamLayout { service: "youtube" });
-    }
     Ok(tracks)
 }
 
@@ -266,21 +297,31 @@ pub fn parse_json3_captions(bytes: &[u8]) -> CoreResult<String> {
 
 pub fn parse_xml_captions(bytes: &[u8]) -> CoreResult<String> {
     let mut reader = quick_xml::Reader::from_reader(bytes);
+    reader.config_mut().expand_empty_elements = true;
     let mut buffer = Vec::new();
+    let mut saw_transcript = false;
+    let mut depth = 0usize;
     let mut current: Option<XmlCaptionEvent> = None;
     let mut output = CaptionOutput::default();
     let mut events = 0usize;
 
     loop {
         match reader.read_event_into(&mut buffer) {
-            Ok(Event::Start(start)) if start.local_name().as_ref() == b"text" => {
-                current = Some(xml_caption_event(&start, reader.decoder())?);
-            }
-            Ok(Event::Empty(start)) if start.local_name().as_ref() == b"text" => {
-                let event = xml_caption_event(&start, reader.decoder())?;
-                output.push(event.start_ms, event.duration_ms, "")?;
+            Ok(Event::Start(start)) => {
+                if depth == 0 {
+                    if saw_transcript || start.local_name().as_ref() != b"transcript" {
+                        return Err(xml_parse_error("expected a single transcript root"));
+                    }
+                    saw_transcript = true;
+                } else if start.local_name().as_ref() == b"text" {
+                    current = Some(xml_caption_event(&start, reader.decoder())?);
+                }
+                depth += 1;
             }
             Ok(Event::Text(text)) => {
+                if depth == 0 && !text.as_ref().trim_ascii().is_empty() {
+                    return Err(xml_parse_error("unexpected text outside transcript"));
+                }
                 if let Some(event) = &mut current {
                     event
                         .text
@@ -299,14 +340,18 @@ pub fn parse_xml_captions(bytes: &[u8]) -> CoreResult<String> {
                     event.text.push_str(&decode_xml_reference(&reference)?);
                 }
             }
-            Ok(Event::End(end)) if end.local_name().as_ref() == b"text" => {
-                if let Some(event) = current.take() {
-                    events += 1;
-                    if events > MAX_CAPTION_EVENTS {
-                        break;
-                    }
-                    if let Some(text) = normalize_caption_text(&decode_entities(&event.text)) {
-                        output.push(event.start_ms, event.duration_ms, &text)?;
+            Ok(Event::End(end)) => {
+                // quick-xml rejects unmatched closing tags by default.
+                depth -= 1;
+                if end.local_name().as_ref() == b"text" {
+                    if let Some(event) = current.take() {
+                        events += 1;
+                        if events > MAX_CAPTION_EVENTS {
+                            break;
+                        }
+                        if let Some(text) = normalize_caption_text(&decode_entities(&event.text)) {
+                            output.push(event.start_ms, event.duration_ms, &text)?;
+                        }
                     }
                 }
             }
@@ -316,7 +361,8 @@ pub fn parse_xml_captions(bytes: &[u8]) -> CoreResult<String> {
                     message: "caption DTDs are not supported".into(),
                 });
             }
-            Ok(Event::Eof) => break,
+            Ok(Event::Eof) if saw_transcript && depth == 0 => break,
+            Ok(Event::Eof) => return Err(xml_parse_error("missing or incomplete transcript")),
             Ok(_) => {}
             Err(error) => return Err(xml_parse_error(error)),
         }
@@ -327,7 +373,12 @@ pub fn parse_xml_captions(bytes: &[u8]) -> CoreResult<String> {
 }
 
 pub fn parse_search_results(html: &str, limit: usize) -> CoreResult<Vec<YoutubeSearchResult>> {
-    let value = extract_named_json(html, &["ytInitialData"], value_has_search_results)?;
+    let value = extract_named_json(
+        html,
+        &youtube_document(html)?,
+        &["ytInitialData"],
+        value_has_search_results,
+    )?;
     let limit = limit.min(MAX_SEARCH_RESULTS);
     let mut budget = JsonTraversalBudget::default();
     let mut seen = HashSet::new();
@@ -389,7 +440,6 @@ struct TextRun {
 
 #[derive(Debug, Deserialize)]
 struct Json3Captions {
-    #[serde(default)]
     events: Vec<Json3Event>,
 }
 
@@ -516,16 +566,34 @@ fn collect_video_renderers(
     Ok(())
 }
 
-fn extract_named_json<F>(html: &str, names: &[&str], accepts: F) -> CoreResult<Value>
+fn youtube_document(html: &str) -> CoreResult<scraper::Html> {
+    let document = scraper::Html::parse_document(html);
+    if is_youtube_interstitial(html, &document) {
+        return Err(Error::UpstreamLayout { service: "youtube" });
+    }
+    Ok(document)
+}
+
+fn extract_named_json<F>(
+    html: &str,
+    document: &scraper::Html,
+    names: &[&str],
+    accepts: F,
+) -> CoreResult<Value>
 where
     F: Fn(&Value) -> CoreResult<bool>,
 {
-    if is_youtube_consent_or_layout(html) {
-        return Err(Error::UpstreamLayout { service: "youtube" });
+    // A string or comment cannot continue across script elements. Keep the
+    // candidate priorities shared, but start the lexer fresh for each script.
+    let selector = scraper::Selector::parse("script").expect("valid script selector");
+    let mut scripts = document.select(&selector).peekable();
+    if scripts.peek().is_none() {
+        return NamedJsonScanner::extract([NamedJsonScanner::new(html, names)], accepts);
     }
-
-    let mut scanner = NamedJsonScanner::new(html, names);
-    scanner.extract(accepts)
+    let scanners = scripts
+        .flat_map(|script| script.text())
+        .map(|source| NamedJsonScanner::new(source, names));
+    NamedJsonScanner::extract(scanners, accepts)
 }
 
 #[cfg(test)]
@@ -538,12 +606,7 @@ fn extract_named_json_with_stats<F>(
 where
     F: Fn(&Value) -> CoreResult<bool>,
 {
-    if is_youtube_consent_or_layout(html) {
-        return Err(Error::UpstreamLayout { service: "youtube" });
-    }
-
-    let mut scanner = NamedJsonScanner::with_stats(html, names, stats);
-    scanner.extract(accepts)
+    NamedJsonScanner::extract([NamedJsonScanner::with_stats(html, names, stats)], accepts)
 }
 
 #[cfg(test)]
@@ -592,45 +655,47 @@ impl<'a, 'stats> NamedJsonScanner<'a, 'stats> {
 }
 
 impl<'a, 'stats> NamedJsonScanner<'a, 'stats> {
-    fn extract<F>(&mut self, accepts: F) -> CoreResult<Value>
+    fn extract<F>(scanners: impl IntoIterator<Item = Self>, accepts: F) -> CoreResult<Value>
     where
         F: Fn(&Value) -> CoreResult<bool>,
     {
         let mut first_parseable: Option<(usize, Value)> = None;
         let mut first_accepted: Option<(usize, Value)> = None;
-        let mut index = 0usize;
+        for mut scanner in scanners {
+            let mut index = 0usize;
 
-        while index < self.html.len() {
-            match self.scan_at(index) {
-                NamedJsonScan::Candidate {
-                    raw,
-                    end,
-                    name_priority,
-                } => {
-                    index = end.max(index + 1).min(self.html.len());
-                    let Ok(value) = raw_to_json(raw) else {
-                        continue;
-                    };
-                    if first_parseable
-                        .as_ref()
-                        .is_none_or(|(priority, _)| name_priority < *priority)
-                    {
-                        first_parseable = Some((name_priority, value.clone()));
-                    }
-                    if accepts(&value)? {
-                        if name_priority == 0 {
-                            return Ok(value);
-                        }
-                        if first_accepted
+            while index < scanner.html.len() {
+                match scanner.scan_at(index) {
+                    NamedJsonScan::Candidate {
+                        raw,
+                        end,
+                        name_priority,
+                    } => {
+                        index = end.max(index + 1).min(scanner.html.len());
+                        let Ok(value) = raw_to_json(raw) else {
+                            continue;
+                        };
+                        if first_parseable
                             .as_ref()
                             .is_none_or(|(priority, _)| name_priority < *priority)
                         {
-                            first_accepted = Some((name_priority, value));
+                            first_parseable = Some((name_priority, value.clone()));
+                        }
+                        if accepts(&value)? {
+                            if name_priority == 0 {
+                                return Ok(value);
+                            }
+                            if first_accepted
+                                .as_ref()
+                                .is_none_or(|(priority, _)| name_priority < *priority)
+                            {
+                                first_accepted = Some((name_priority, value));
+                            }
                         }
                     }
-                }
-                NamedJsonScan::Advance(next) => {
-                    index = next.max(index + 1).min(self.html.len());
+                    NamedJsonScan::Advance(next) => {
+                        index = next.max(index + 1).min(scanner.html.len());
+                    }
                 }
             }
         }
@@ -1590,11 +1655,20 @@ fn is_video_id_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'
 }
 
-fn is_youtube_consent_or_layout(html: &str) -> bool {
-    html.contains("consent.youtube.com")
-        || html.contains("ServiceLogin")
-        || html.contains("captcha")
-        || html.contains("unusual traffic")
+fn is_youtube_interstitial(html: &str, document: &scraper::Html) -> bool {
+    if html.contains("consent.youtube.com") || html.contains("unusual traffic") {
+        return true;
+    }
+    if !html.contains("ServiceLogin") && !html.contains("captcha") {
+        return false;
+    }
+    // Normal watch and search pages also contain SIGNIN_URL and badge CSS.
+    // Only treat actual login forms or challenge widgets as interstitials.
+    let challenge = scraper::Selector::parse(
+        r#"form[action*="ServiceLogin"], form[action*="captcha"], [id*="captcha"], .g-recaptcha, iframe[src*="captcha"]"#,
+    )
+    .expect("static YouTube interstitial selector is valid");
+    document.select(&challenge).next().is_some()
 }
 
 fn json_parse_error(error: serde_json::Error) -> Error {
@@ -1614,6 +1688,47 @@ fn xml_parse_error(error: impl std::fmt::Display) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_tracks_allow_fallback_but_interstitials_and_unsafe_urls_do_not() {
+        assert!(
+            available_caption_tracks("<script>var ytInitialPlayerResponse = {};</script>")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            available_caption_tracks(r#"<form id="captcha-form"></form>"#),
+            Err(Error::UpstreamLayout { service: "youtube" })
+        ));
+        let unsafe_player = include_str!("../tests/fixtures/youtube-player.html").replace(
+            "https://www.youtube.com/api/timedtext",
+            "https://example.org/api/timedtext",
+        );
+        assert!(matches!(
+            available_caption_tracks(&unsafe_player),
+            Err(Error::Policy(_))
+        ));
+    }
+
+    #[test]
+    fn empty_timedtext_allows_fallback_but_malformed_json_is_an_error() {
+        let mut response = rscraper_core::RawResponse {
+            url: Url::parse("https://www.youtube.com/api/timedtext").unwrap(),
+            status: 200,
+            content_type: Some("text/html".into()),
+            bytes: Vec::new(),
+            via: rscraper_core::FetchVia::Test,
+            rate_limit: Default::default(),
+        };
+        assert!(parse_transcript_response(&response).unwrap().is_empty());
+        response.bytes = br#"{"events":["#.to_vec();
+        assert!(matches!(
+            parse_transcript_response(&response),
+            Err(Error::Parse { .. })
+        ));
+        response.bytes = include_bytes!("../tests/fixtures/youtube-captions.xml").to_vec();
+        assert!(!parse_transcript_response(&response).unwrap().is_empty());
+    }
 
     #[test]
     fn review_caption_errors_take_precedence_over_parseable_content() {

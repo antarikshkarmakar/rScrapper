@@ -145,8 +145,13 @@ async fn check_local_request(context: &AppContext, url: Url) -> Check {
 async fn check_tls_verification(context: &AppContext) -> Result<Check> {
     let fixture = UntrustedTlsFixture::spawn().await?;
     let request = FetchRequest::request(fixture.url().as_str())?;
-    let check = match context.fetch.fetch_request(request).await {
-        Err(error) if fixture.accepted() && is_unknown_issuer_error(&error) => Check {
+    let result = context.fetch.fetch_request(request).await;
+    Ok(tls_verification_result(result, fixture.accepted()))
+}
+
+fn tls_verification_result(result: Result<rscraper_core::Page>, accepted: bool) -> Check {
+    match result {
+        Err(error) if accepted && is_unknown_issuer_error(&error) => Check {
             name: "TLS verification".into(),
             status: Status::Ok,
             detail: "shared FetchClient rejected an untrusted local certificate".into(),
@@ -164,8 +169,7 @@ async fn check_tls_verification(context: &AppContext) -> Result<Check> {
             detail: "shared FetchClient accepted an untrusted local certificate".into(),
             fix: Some("do not use this build until TLS verification is restored".into()),
         },
-    };
-    Ok(check)
+    }
 }
 
 fn is_unknown_issuer_error(error: &Error) -> bool {
@@ -496,9 +500,8 @@ impl Drop for UntrustedTlsFixture {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rscraper_core::{FetchClient, NetworkPolicy, OperationLimits};
+    use rscraper_core::FetchClient;
     use std::fs;
-    use std::time::Duration;
     use tempfile::TempDir;
 
     #[tokio::test]
@@ -514,24 +517,18 @@ mod tests {
         assert_eq!(check.status, Status::Fail);
     }
 
-    #[tokio::test]
-    async fn request_timeout_is_not_tls_certificate_proof() {
-        let context = AppContext {
-            fetch: FetchClient::builder()
-                .policy(NetworkPolicy::AllowPrivate)
-                .limits(OperationLimits {
-                    request_timeout: Duration::from_nanos(1),
-                    ..OperationLimits::default()
-                })
-                .build()
-                .unwrap(),
-            browser: None,
-            config_dir: TempDir::new().unwrap().path().to_path_buf(),
-        };
-
-        let check = check_tls_verification(&context).await.unwrap();
-
-        assert_eq!(check.status, Status::Fail);
+    #[test]
+    fn request_timeout_is_not_tls_certificate_proof() {
+        // A loopback handshake can finish before even the shortest timer fires.
+        for accepted in [false, true] {
+            let timeout = Error::Timeout {
+                operation: "request",
+            };
+            assert_eq!(
+                tls_verification_result(Err(timeout), accepted).status,
+                Status::Fail
+            );
+        }
     }
 
     #[tokio::test]
