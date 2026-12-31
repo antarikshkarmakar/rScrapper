@@ -9,42 +9,39 @@ use crate::{Error, Result};
 use ego_tree::{iter::Edge, NodeId};
 use scraper::{ElementRef, Html, Selector};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 const DEFAULT_MINIMUM_SCORE: f64 = 0.5;
 const TEXT_SNIPPET_CHARS: usize = 80;
 
+// Selection is synchronous. Parallel tests must only measure their own traversal.
 #[cfg(test)]
-static CANDIDATE_VISITS: AtomicUsize = AtomicUsize::new(0);
-#[cfg(test)]
-static COVERAGE_WORK: AtomicUsize = AtomicUsize::new(0);
-
-#[cfg(test)]
-fn reset_candidate_visits() {
-    CANDIDATE_VISITS.store(0, Ordering::Relaxed);
+thread_local! {
+    static CANDIDATE_VISITS: Cell<usize> = const { Cell::new(0) };
+    static COVERAGE_WORK: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
 fn reset_selector_counters() {
-    CANDIDATE_VISITS.store(0, Ordering::Relaxed);
-    COVERAGE_WORK.store(0, Ordering::Relaxed);
+    CANDIDATE_VISITS.set(0);
+    COVERAGE_WORK.set(0);
 }
 
 #[cfg(test)]
 fn candidate_visits() -> usize {
-    CANDIDATE_VISITS.load(Ordering::Relaxed)
+    CANDIDATE_VISITS.get()
 }
 
 #[cfg(test)]
 fn coverage_work() -> usize {
-    COVERAGE_WORK.load(Ordering::Relaxed)
+    COVERAGE_WORK.get()
 }
 
 #[cfg(test)]
 fn record_candidate_visit() {
-    CANDIDATE_VISITS.fetch_add(1, Ordering::Relaxed);
+    CANDIDATE_VISITS.set(CANDIDATE_VISITS.get() + 1);
 }
 
 #[cfg(not(test))]
@@ -52,7 +49,7 @@ fn record_candidate_visit() {}
 
 #[cfg(test)]
 fn record_coverage_work() {
-    COVERAGE_WORK.fetch_add(1, Ordering::Relaxed);
+    COVERAGE_WORK.set(COVERAGE_WORK.get() + 1);
 }
 
 #[cfg(not(test))]
@@ -855,11 +852,30 @@ mod tests {
     }
 
     #[test]
+    fn selector_work_on_another_thread_does_not_inflate_local_counts() {
+        reset_selector_counters();
+        std::thread::spawn(|| {
+            let document = Html::parse_document(&nested_div_chain(8));
+            let matches = Sel::parse("//div//span")
+                .unwrap()
+                .select(&document)
+                .unwrap();
+            assert_eq!(matches.len(), 1);
+            assert!(candidate_visits() > 0);
+            assert!(coverage_work() > 0);
+        })
+        .join()
+        .unwrap();
+
+        assert_eq!((candidate_visits(), coverage_work()), (0, 0));
+    }
+
+    #[test]
     fn descendant_axis_prunes_covered_nested_contexts_before_traversal() {
         let depth = 64;
         let document = Html::parse_document(&nested_div_chain(depth));
 
-        reset_candidate_visits();
+        reset_selector_counters();
         let matches = Sel::parse("//div//span")
             .unwrap()
             .select(&document)
