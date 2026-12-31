@@ -53,7 +53,7 @@ pub fn trace_service_starting() {
 use rmcp::{
     model::{
         CallToolResult, ContentBlock, CustomRequest, CustomResult, ErrorCode, Implementation,
-        JsonObject, ServerCapabilities, ServerInfo,
+        JsonObject, ServerCapabilities, ServerConfig,
     },
     service::RequestContext,
     tool, tool_handler, tool_router, ErrorData, RoleServer, ServerHandler,
@@ -321,8 +321,8 @@ impl RscraperMcp {
 
 #[tool_handler]
 impl ServerHandler for RscraperMcp {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
             Implementation::new("rscraper-mcp", env!("CARGO_PKG_VERSION")),
         )
     }

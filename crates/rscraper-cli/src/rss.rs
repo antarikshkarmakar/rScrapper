@@ -352,7 +352,7 @@ fn normalize_entry(
         .published
         .as_ref()
         .or(entry.updated.as_ref())
-        .map(|date| date.to_rfc3339())
+        .map(|date| date.timestamp().strftime("%FT%T%.f+00:00").to_string())
         .unwrap_or_default();
 
     if title.is_empty() && link.is_empty() && description.is_empty() {

@@ -668,7 +668,7 @@ async fn start_raw_service(service: RscraperMcp) -> anyhow::Result<RawConnection
             "id": 1,
             "method": "initialize",
             "params": {
-                "protocolVersion": rmcp::model::ProtocolVersion::LATEST,
+                "protocolVersion": rmcp::model::ProtocolVersion::LATEST_WITH_INITIALIZE,
                 "capabilities": {},
                 "clientInfo": { "name": "raw-test-client", "version": "1.0.0" }
             }
@@ -717,7 +717,7 @@ async fn start_permanently_blocked_boundary_with_active_fetch(
             "id": 1,
             "method": "initialize",
             "params": {
-                "protocolVersion": rmcp::model::ProtocolVersion::LATEST,
+                "protocolVersion": rmcp::model::ProtocolVersion::LATEST_WITH_INITIALIZE,
                 "capabilities": {},
                 "clientInfo": { "name": "prefetch-eof-client", "version": "1.0.0" }
             }
@@ -1116,7 +1116,10 @@ async fn initialize_and_tools_list_publish_only_the_supported_contract() -> anyh
         .peer_info()
         .expect("server initialize info");
 
-    assert_eq!(info.protocol_version, rmcp::model::ProtocolVersion::LATEST);
+    assert_eq!(
+        info.protocol_version,
+        rmcp::model::ProtocolVersion::LATEST_WITH_INITIALIZE
+    );
     let server_info = info.server_info.as_ref().expect("server identity");
     assert_eq!(server_info.name, "rscraper-mcp");
     assert_eq!(server_info.version, env!("CARGO_PKG_VERSION"));
@@ -1203,6 +1206,8 @@ async fn malformed_known_tool_containers_are_invalid_params_and_unknown_methods_
         (11, json!({"name": "scrape", "arguments": []})),
         (12, json!({"name": "scrape", "arguments": "wrong"})),
         (13, Value::Null),
+        (15, json!({"name": "scrape", "arguments": null})),
+        (16, json!({"name": ["credential-sentinel"]})),
     ] {
         write_binary_frame(
             &mut connection.stdin,
@@ -1697,7 +1702,7 @@ async fn eof_interrupts_a_permanently_blocked_response_and_reaps_active_work() -
             "id": 1,
             "method": "initialize",
             "params": {
-                "protocolVersion": rmcp::model::ProtocolVersion::LATEST,
+                "protocolVersion": rmcp::model::ProtocolVersion::LATEST_WITH_INITIALIZE,
                 "capabilities": {},
                 "clientInfo": { "name": "blocked-writer-client", "version": "1.0.0" }
             }
@@ -1783,7 +1788,7 @@ async fn eof_interrupts_a_permanently_blocked_boundary_response_and_reaps_active
             "id": 1,
             "method": "initialize",
             "params": {
-                "protocolVersion": rmcp::model::ProtocolVersion::LATEST,
+                "protocolVersion": rmcp::model::ProtocolVersion::LATEST_WITH_INITIALIZE,
                 "capabilities": {},
                 "clientInfo": { "name": "blocked-boundary-client", "version": "1.0.0" }
             }
@@ -1950,7 +1955,7 @@ async fn output_failure_with_open_input_stops_admission_and_reaps_active_work() 
             "id": 1,
             "method": "initialize",
             "params": {
-                "protocolVersion": rmcp::model::ProtocolVersion::LATEST,
+                "protocolVersion": rmcp::model::ProtocolVersion::LATEST_WITH_INITIALIZE,
                 "capabilities": {},
                 "clientInfo": { "name": "failed-writer-client", "version": "1.0.0" }
             }
@@ -2422,7 +2427,7 @@ async fn oversized_inbound_line_is_bounded_discarded_and_next_frame_recovers() -
             "id": 1,
             "method": "initialize",
             "params": {
-                "protocolVersion": rmcp::model::ProtocolVersion::LATEST,
+                "protocolVersion": rmcp::model::ProtocolVersion::LATEST_WITH_INITIALIZE,
                 "capabilities": {},
                 "clientInfo": {"name": "bounded-frame-test", "version": "1.0.0"}
             }
@@ -2566,7 +2571,7 @@ async fn binary_stdio_is_pure_recovers_from_malformed_input_and_exits_on_eof() -
             "id": 1,
             "method": "initialize",
             "params": {
-                "protocolVersion": rmcp::model::ProtocolVersion::LATEST,
+                "protocolVersion": rmcp::model::ProtocolVersion::LATEST_WITH_INITIALIZE,
                 "capabilities": {},
                 "clientInfo": { "name": "raw-test-client", "version": "1.0.0" }
             }
@@ -2578,7 +2583,7 @@ async fn binary_stdio_is_pure_recovers_from_malformed_input_and_exits_on_eof() -
     assert_eq!(initialized["id"], 1);
     assert_eq!(
         initialized["result"]["protocolVersion"],
-        json!(rmcp::model::ProtocolVersion::LATEST)
+        json!(rmcp::model::ProtocolVersion::LATEST_WITH_INITIALIZE)
     );
     assert_eq!(initialized["result"]["serverInfo"]["name"], "rscraper-mcp");
 

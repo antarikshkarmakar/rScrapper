@@ -170,7 +170,10 @@ impl TestTlsServer {
             rcgen::generate_simple_self_signed(vec!["tls.test".into()]).unwrap();
         let certificate = cert.der().clone();
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
-        let config = ServerConfig::builder()
+        let provider = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
+        let config = ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(vec![certificate], key)
             .unwrap();

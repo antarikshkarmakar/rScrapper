@@ -26,6 +26,15 @@ fn rss_namespaces_cdata_relative_guid_and_unusable_entries_are_normalized() {
 }
 
 #[test]
+fn feed_dates_preserve_fractional_seconds_and_normalize_offsets_to_utc() {
+    let feed_url = Url::parse("https://example.com/news.json").unwrap();
+    let feed = include_str!("fixtures/json-feed.json")
+        .replace("2024-10-03T04:05:06Z", "2024-10-03T04:05:06.125+05:30");
+    let items = parse_feed_bytes(feed.as_bytes(), &feed_url, 20).unwrap();
+    assert_eq!(items[0].date, "2024-10-02T22:35:06.125+00:00");
+}
+
+#[test]
 fn atom_cdata_prefers_alternate_links_and_rfc3339_dates() {
     let feed_url = Url::parse("https://example.com/feeds/atom.xml").unwrap();
     let items = parse_feed_bytes(include_bytes!("fixtures/atom-cdata.xml"), &feed_url, 20).unwrap();

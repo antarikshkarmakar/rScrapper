@@ -256,7 +256,7 @@ unauthenticated; configured bearer auth covers `/scrape`, `/search`, and
 
 ## MCP SDK and stdio
 
-The hand-written 0.1 protocol loop is replaced by official `rmcp` 3.1.4
+The hand-written 0.1 protocol loop is replaced by official `rmcp` 3.17.1
 service/tool macros. Embedders can serve the same typed service:
 
 ```rust
@@ -332,7 +332,7 @@ Tor, and has no direct-network recovery path.
 - Minimum Rust: `1.88`
 - `scraper`: `0.27.0`
 - `ego-tree`: `0.11`
-- `rmcp`: `3.1.4`
+- `rmcp`: `3.17.1`
 - HTTP TLS backend: rustls-only
 
 Regenerate against the checked-in lockfile and run the full deterministic gate

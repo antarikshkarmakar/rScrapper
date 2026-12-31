@@ -452,7 +452,7 @@ where
         )
     }
 
-    /// rmcp 3.1.4's custom-request deserializer uses a metadata-flattening
+    /// rmcp's custom-request deserializer uses a metadata-flattening
     /// helper that requires `params` to be an object. Preserve JSON-RPC's
     /// broader custom-method semantics without bypassing rmcp dispatch: only
     /// an otherwise valid request for a non-standard method is constructed as
@@ -649,13 +649,24 @@ where
                     self.begin_shutdown();
                     return Some(None);
                 }
-                if active_ids.contains(&id) {
+                let rejection = if active_ids.contains(&id) {
+                    Some(ErrorData::invalid_request("duplicate request id", None))
+                } else if matches!(&request.request, ClientRequest::CustomRequest(custom)
+                    if custom.method == "tools/call")
+                {
+                    // rmcp decodes malformed tool calls as custom requests and
+                    // would attach deserialization details before our handler.
+                    Some(ErrorData::invalid_params(
+                        "invalid tools/call parameters",
+                        None,
+                    ))
+                } else {
+                    None
+                };
+                if let Some(error) = rejection {
                     drop(active_ids);
                     self.pending_inbound.take();
-                    self.queue_boundary_error(
-                        ErrorData::invalid_request("duplicate request id", None),
-                        Some(id),
-                    );
+                    self.queue_boundary_error(error, Some(id));
                     Some(None)
                 } else {
                     active_ids.insert(id);

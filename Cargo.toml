@@ -36,8 +36,10 @@ chromiumoxide = { version = "0.9.1", default-features = false }
 tempfile = "3"
 async-tungstenite = { version = "0.32", features = ["tokio-runtime"] }
 base64 = "0.23"
-pulldown-cmark = "0.13.4"
-feed-rs = "2.4.0"
+pulldown-cmark = "0.13.6"
+# Upstream's Jiff migration before the UUID bump that requires Rust 1.89.
+# Keep uuid 1.26.1 locked until a compatible release is available.
+feed-rs = { git = "https://github.com/feed-rs/feed-rs.git", rev = "17aeb5f2fd933eb142ae1728e6c52d5fa7c97aa9" }
 quick-xml = { version = "0.41.0", features = ["encoding"] }
 rcgen = "0.13"
 tokio-rustls = "0.26"
@@ -48,9 +50,9 @@ tower-http = { version = "0.7", features = ["catch-panic", "limit", "request-id"
 subtle = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-rmcp = { version = "=3.1.4", default-features = false }
+rmcp = { version = "=3.17.1", default-features = false }
 schemars = "1.0"
-rustix = { version = "1.1.4", features = ["fs"] }
+rustix = { version = "1.1.6", features = ["fs"] }
 data-encoding = "2.11.1"
 sha3 = "0.12.0"
 icu_properties = { version = "=2.3.0", default-features = false, features = ["compiled_data"] }

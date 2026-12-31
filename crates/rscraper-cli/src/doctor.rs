@@ -448,7 +448,10 @@ impl UntrustedTlsFixture {
                 ))
             })?;
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
-        let config = ServerConfig::builder()
+        let provider = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
+        let config = ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .map_err(|error| Error::Io(std::io::Error::other(error)))?
             .with_no_client_auth()
             .with_single_cert(vec![cert.der().clone()], key)
             .map_err(|_| {
