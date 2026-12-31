@@ -96,6 +96,9 @@ enum SocialCmd {
         query: String,
         #[arg(short = 'n', long, default_value_t = 5)]
         n: usize,
+        /// Search indexed videos via DuckDuckGo and optional Bing fallback instead of Bilibili.
+        #[arg(long)]
+        web: bool,
     },
     /// Xiaohongshu search using private local cookies.
     Xiaohongshu { query: String },
@@ -207,9 +210,17 @@ async fn run(cli: &Cli) -> Result<()> {
                 let human = output::render_reddit(&response);
                 output::emit_value(cli.json, &response, &human)
             }
-            SocialCmd::Bilibili { query, n } => {
-                let response = social::bilibili(&context, query, *n).await?;
-                let human = output::render_bilibili(&response);
+            SocialCmd::Bilibili { query, n, web } => {
+                let response = if *web {
+                    social::bilibili_web(&context, query, *n).await?
+                } else {
+                    social::bilibili(&context, query, *n).await?
+                };
+                let human = if *web && response.results.is_empty() {
+                    "No indexed Bilibili video links found.".into()
+                } else {
+                    output::render_bilibili(&response)
+                };
                 output::emit_value(cli.json, &response, &human)
             }
             SocialCmd::Xiaohongshu { query } => {

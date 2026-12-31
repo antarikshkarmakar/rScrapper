@@ -155,7 +155,7 @@ rscraper github issues <OWNER_REPO> [-n <N>]
 rscraper rss <URL>
 rscraper social twitter [QUERY]
 rscraper social reddit <QUERY> [-n <N>]
-rscraper social bilibili <QUERY> [-n <N>]
+rscraper social bilibili <QUERY> [-n <N>] [--web]
 rscraper social xiaohongshu <QUERY>
 rscraper social linkedin <QUERY>
 rscraper setup <PLATFORM>
@@ -183,6 +183,20 @@ browser cookies, follows no redirects, and never retries anonymously.
 Supply a fresh token when it expires. Without either variable, the legacy
 public search uses an existing `reddit.cookies.txt` if present. Setup no
 longer writes placeholder credentials. Access depends on Reddit's policies.
+
+#### Bilibili video search
+
+Direct search can return HTTP 412 when Bilibili's security policy rejects
+the request. The CLI reports the denial and stops. It does not retry or
+send your query to other providers. Run `rscraper setup bilibili` for help.
+
+To search publicly indexed videos, use
+`rscraper social bilibili --web "rust" -n 3`. This sends the query to
+DuckDuckGo and may use Bing. The CLI keeps only distinct, direct
+`https://www.bilibili.com/video/BV…` links and does not open them.
+Web results use search snippets for descriptions and leave the author
+empty. Index coverage varies, so an empty web result does not mean
+Bilibili has no matching videos.
 
 #### YouTube subtitles
 

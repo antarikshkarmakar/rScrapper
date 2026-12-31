@@ -34,12 +34,6 @@ fn recognized_core_error(error: &Error) -> bool {
     true
 }
 
-fn bilibili_search_rejected(error: &Error) -> bool {
-    matches!(error, Error::HttpStatus { status: 412, url }
-        if url.origin().ascii_serialization() == "https://api.bilibili.com"
-            && url.path() == "/x/web-interface/search/type")
-}
-
 #[test]
 fn only_bilibili_search_recognizes_its_http_412_rejection() {
     let endpoint = "https://api.bilibili.com/x/web-interface/search/type";
@@ -57,7 +51,7 @@ fn only_bilibili_search_recognizes_its_http_412_rejection() {
             status,
             url: Url::parse(url).unwrap(),
         };
-        assert_eq!(bilibili_search_rejected(&error), expected);
+        assert_eq!(social::bilibili_search_rejected(&error), expected);
         assert!(!recognized_core_error(&error));
     }
 }
@@ -175,7 +169,7 @@ async fn live_bilibili_is_structural_or_reports_provider_rejection() {
                 .iter()
                 .all(|video| !video.title.is_empty() && video.url.has_host()));
         }
-        Err(error) if bilibili_search_rejected(&error) => {
+        Err(error) if social::bilibili_search_rejected(&error) => {
             eprintln!("Bilibili rejected the search request (HTTP 412)");
         }
         Err(error) => assert!(recognized_core_error(&error), "{error}"),

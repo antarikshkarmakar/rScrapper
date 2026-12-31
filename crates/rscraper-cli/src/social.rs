@@ -4,10 +4,10 @@ use crate::context::AppContext;
 use crate::cookies::{
     create_private_file_if_missing, ensure_private_directory, load_platform_cookies,
 };
-use crate::web::ensure_success;
+use crate::web::{self, ensure_success};
 use reqwest::cookie::CookieStore;
 use reqwest::header::{HeaderValue, ACCEPT, AUTHORIZATION, COOKIE, USER_AGENT};
-use rscraper_core::{truncate_chars, Error, FetchRequest, FetchStep, Result};
+use rscraper_core::{truncate_chars, Error, FetchHostRestriction, FetchRequest, FetchStep, Result};
 use scraper::{ElementRef, Html, Selector};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -664,7 +664,11 @@ pub fn setup(context: &AppContext, platform: &str) -> Result<SetupResponse> {
         ),
         "bilibili" => (
             "no",
-            vec!["Bilibili search uses the public API; no cookie file is created.".into()],
+            vec![
+                "Direct search can be blocked by Bilibili's security policy (HTTP 412).".into(),
+                "For indexed videos, use `rscraper social bilibili --web <QUERY>`. This sends the query to DuckDuckGo and may use Bing.".into(),
+                "For direct access, use https://search.bilibili.com/ in your browser. No cookie file is created.".into(),
+            ],
             None,
             None,
         ),
@@ -708,17 +712,96 @@ pub fn setup(context: &AppContext, platform: &str) -> Result<SetupResponse> {
 
 pub async fn bilibili(context: &AppContext, query: &str, count: usize) -> Result<BilibiliResponse> {
     validate_query_count(query, count)?;
-    let mut url = Url::parse("https://api.bilibili.com/x/web-interface/search/type")
-        .expect("static Bilibili search URL is valid");
-    url.query_pairs_mut()
-        .append_pair("search_type", "video")
-        .append_pair("keyword", query.trim());
     let page = context
         .fetch
-        .fetch_request(FetchRequest::request(url.as_str())?)
+        .fetch_request(bilibili_request(query)?)
         .await?;
-    ensure_success(page.status, &page.url, None)?;
-    parse_bilibili_response(page.html.as_bytes(), query, count)
+    parse_bilibili_page(page.status, page.url, page.html.as_bytes(), query, count)
+}
+
+fn bilibili_request(query: &str) -> Result<FetchRequest> {
+    let mut request =
+        FetchRequest::request("https://api.bilibili.com/x/web-interface/search/type")?;
+    request.host_restriction = Some(FetchHostRestriction::https_label_suffixes([
+        "api.bilibili.com",
+    ])?);
+    request
+        .url
+        .query_pairs_mut()
+        .append_pair("search_type", "video")
+        .append_pair("keyword", query.trim());
+    Ok(request)
+}
+
+fn parse_bilibili_page(
+    status: u16,
+    mut url: Url,
+    body: &[u8],
+    query: &str,
+    count: usize,
+) -> Result<BilibiliResponse> {
+    url.set_query(None);
+    url.set_fragment(None);
+    ensure_success(status, &url, None)?;
+    parse_bilibili_response(body, query, count)
+}
+
+/// Only a 412 at the video search endpoint is a known Bilibili rejection.
+pub fn bilibili_search_rejected(error: &Error) -> bool {
+    matches!(error, Error::HttpStatus { status: 412, url }
+        if url.origin().ascii_serialization() == "https://api.bilibili.com"
+            && url.path() == "/x/web-interface/search/type")
+}
+
+/// Explicit web search only. Direct searches never forward queries to another provider.
+pub async fn bilibili_web(
+    context: &AppContext,
+    query: &str,
+    count: usize,
+) -> Result<BilibiliResponse> {
+    validate_query_count(query, count)?;
+    let query = query.trim();
+    let scoped = format!("site:www.bilibili.com/video/ {query}");
+    let hits = web::search(context, &scoped, web::MAX_SEARCH_RESULTS, false).await?;
+    Ok(bilibili_web_results(hits.results, query, count))
+}
+
+fn bilibili_web_results(
+    hits: impl IntoIterator<Item = web::SearchHit>,
+    query: &str,
+    count: usize,
+) -> BilibiliResponse {
+    // A search engine can ignore site filters. Never fetch a result or follow a wrapper.
+    let mut seen = std::collections::HashSet::new();
+    let results: Vec<_> = hits
+        .into_iter()
+        .filter_map(|hit| {
+            let mut url = hit.url;
+            if !http_url(&url) || url.origin().ascii_serialization() != "https://www.bilibili.com" {
+                return None;
+            }
+            let path = url.path().strip_suffix('/').unwrap_or(url.path());
+            let id = canonical_bvid(path.strip_prefix("/video/")?)?;
+            if !seen.insert(id.to_owned()) {
+                return None;
+            }
+            url.set_query(None);
+            url.set_fragment(None);
+            url.path_segments_mut().ok()?.pop_if_empty();
+            Some(BilibiliVideo {
+                title: hit.title,
+                url,
+                author: String::new(),
+                description: hit.snippet,
+            })
+        })
+        .take(count)
+        .collect();
+    BilibiliResponse {
+        query: query.to_owned(),
+        count: results.len(),
+        results,
+    }
 }
 
 fn reject_auth_page(service: &'static str, html: &str) -> Result<()> {
@@ -861,6 +944,88 @@ fn json_error(kind: &'static str, error: serde_json::Error) -> Error {
 mod tests {
     use super::*;
     use std::ffi::OsStr;
+
+    #[test]
+    fn direct_bilibili_search_restricts_redirects_to_https_api_hosts() {
+        let request = bilibili_request(" rust & c++ ").unwrap();
+        assert_eq!(
+            request.url.as_str(),
+            "https://api.bilibili.com/x/web-interface/search/type?search_type=video&keyword=rust+%26+c%2B%2B"
+        );
+        let restriction = request
+            .host_restriction
+            .expect("restrict direct search redirects");
+        restriction.validate(&request.url).unwrap();
+        for target in [
+            "https://api.bilibili.com.evil.example/",
+            "https://www.bing.com/search",
+            "http://api.bilibili.com/",
+            "https://api.bilibili.com:8443/",
+        ] {
+            assert!(matches!(
+                restriction.validate(&Url::parse(target).unwrap()),
+                Err(Error::Policy(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn bilibili_rejection_precedes_json_parsing_and_keeps_queries_private() {
+        let url: Url =
+            "https://api.bilibili.com/x/web-interface/search/type?keyword=private-sentinel"
+                .parse()
+                .unwrap();
+        let body = b"<html>412 - request rejected by security policy. body-sentinel</html>";
+        let error = parse_bilibili_page(412, url.clone(), body, "rust", 3).unwrap_err();
+        assert!(bilibili_search_rejected(&error));
+        assert!(!format!("{error:?} {error}").contains("sentinel"));
+        assert!(matches!(
+            parse_bilibili_page(429, url.clone(), body, "rust", 3),
+            Err(Error::RateLimited { .. })
+        ));
+        assert!(matches!(
+            parse_bilibili_page(200, url, body, "rust", 3),
+            Err(Error::Parse {
+                kind: "bilibili",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn bilibili_web_filters_and_deduplicates_before_limiting_results() {
+        let urls = [
+            "https://www.bilibili.com.evil.example/video/BV1fixture01",
+            "https://www.bilibili.com:8443/video/BV1fixture01",
+            "https://www.bilibili.com/video/BV1fixture01/more",
+            "https://www.bilibili.com/video/not-a-bvid",
+            "https://www.bilibili.com/video/BV1fixture01/?tracking=secret#fragment",
+            "https://www.bilibili.com/video/BV1fixture01",
+            "https://www.bilibili.com/video/BV1fixture02/",
+            "https://www.bilibili.com/video/BV1fixture03",
+        ];
+        let hits = urls
+            .into_iter()
+            .enumerate()
+            .map(|(i, url)| crate::web::SearchHit {
+                title: format!("Video {i}"),
+                url: url.parse().unwrap(),
+                snippet: "Search snippet".into(),
+                markdown: None,
+                scrape_error: None,
+            });
+        let result = bilibili_web_results(hits, "rust", 2);
+        assert_eq!(result.count, 2);
+        assert_eq!(result.results.len(), 2);
+        assert_eq!(result.results[0].title, "Video 4");
+        assert_eq!(
+            result.results[0].url.as_str(),
+            "https://www.bilibili.com/video/BV1fixture01"
+        );
+        assert_eq!(result.results[1].title, "Video 6");
+        assert_eq!(result.results[1].description, "Search snippet");
+        assert!(result.results[1].author.is_empty());
+    }
 
     #[test]
     fn reddit_oauth_uses_only_the_api_origin_and_never_mixes_cookie_credentials() {

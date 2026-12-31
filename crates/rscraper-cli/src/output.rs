@@ -50,6 +50,36 @@ fn error_details(error: &anyhow::Error) -> (&'static str, String) {
 }
 
 #[test]
+fn bilibili_rejection_never_echoes_search_terms_or_relabels_other_http_errors() {
+    let endpoint = "https://api.bilibili.com/x/web-interface/search/type";
+    for (status, base, rejected) in [
+        (412, endpoint, true),
+        (503, endpoint, false),
+        (412, "https://api.bilibili.com/other", false),
+        (
+            412,
+            "https://example.org/x/web-interface/search/type",
+            false,
+        ),
+        (
+            412,
+            "https://api.bilibili.com:8443/x/web-interface/search/type",
+            false,
+        ),
+    ] {
+        let error = Error::HttpStatus {
+            status,
+            url: format!("{base}?keyword=private-sentinel").parse().unwrap(),
+        };
+        let (code, message) = core_error(&error);
+        assert_eq!(code, "http_status");
+        assert_eq!(message.contains("setup bilibili"), rejected);
+        assert!(message.contains(&status.to_string()));
+        assert!(!message.contains("private-sentinel"));
+    }
+}
+
+#[test]
 fn caption_unavailability_is_actionable_without_exposing_error_context() {
     let error = anyhow::Error::new(youtube::CaptionsUnavailable).context("signed-url-sentinel");
     let (code, message) = error_details(&error);
@@ -211,6 +241,10 @@ fn core_error(error: &Error) -> (&'static str, String) {
         Error::BodyLimit { limit } => (
             "body_limit",
             format!("response exceeded the {limit}-byte limit"),
+        ),
+        Error::HttpStatus { .. } if social::bilibili_search_rejected(error) => (
+            "http_status",
+            "Bilibili rejected this search (HTTP 412). Its security policy can block direct requests. Run `rscraper setup bilibili` for alternatives.".into(),
         ),
         Error::HttpStatus { status, .. } => {
             ("http_status", format!("upstream returned HTTP {status}"))

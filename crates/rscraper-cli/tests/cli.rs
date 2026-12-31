@@ -187,9 +187,24 @@ fn fixture_free_setup_json_keeps_the_documented_output_shape() {
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["platform"], "bilibili");
     assert_eq!(value["needs_login"], "no");
+    assert!(value["steps"].to_string().contains("--web"));
+    assert!(value["cookie_path"].is_null());
     assert!(value["steps"]
         .as_array()
         .is_some_and(|steps| !steps.is_empty()));
+}
+
+#[test]
+fn bilibili_web_validates_before_sending_a_search() {
+    for args in [
+        ["social", "bilibili", "--web", "rust", "-n", "0"],
+        ["social", "bilibili", "--web", "   ", "-n", "3"],
+    ] {
+        let output = rscraper().arg("--json").args(args).output().unwrap();
+        assert!(!output.status.success());
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["error"]["code"], "invalid_input");
+    }
 }
 
 #[test]
