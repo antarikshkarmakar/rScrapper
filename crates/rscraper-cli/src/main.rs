@@ -90,6 +90,9 @@ enum SocialCmd {
         query: String,
         #[arg(short = 'n', long, default_value_t = 10)]
         n: usize,
+        /// Search indexed posts via DuckDuckGo and optional Bing fallback without Reddit credentials.
+        #[arg(long)]
+        web: bool,
     },
     /// Public Bilibili video search.
     Bilibili {
@@ -205,7 +208,24 @@ async fn run(cli: &Cli) -> Result<()> {
                 let human = response.content.clone();
                 output::emit_value(cli.json, &response, &human)
             }
-            SocialCmd::Reddit { query, n } => {
+            SocialCmd::Reddit {
+                query,
+                n,
+                web: true,
+            } => {
+                let response = social::reddit_web(&context, query, *n).await?;
+                let human = if response.results.is_empty() {
+                    "No indexed Reddit posts found.".into()
+                } else {
+                    output::render_search(&response)
+                };
+                output::emit_value(cli.json, &response, &human)
+            }
+            SocialCmd::Reddit {
+                query,
+                n,
+                web: false,
+            } => {
                 let response = social::reddit(&context, query, *n).await?;
                 let human = output::render_reddit(&response);
                 output::emit_value(cli.json, &response, &human)

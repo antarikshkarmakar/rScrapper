@@ -154,7 +154,7 @@ rscraper github readme <OWNER_REPO>
 rscraper github issues <OWNER_REPO> [-n <N>]
 rscraper rss <URL>
 rscraper social twitter [QUERY]
-rscraper social reddit <QUERY> [-n <N>]
+rscraper social reddit <QUERY> [-n <N>] [--web]
 rscraper social bilibili <QUERY> [-n <N>] [--web]
 rscraper social xiaohongshu <QUERY>
 rscraper social linkedin <QUERY>
@@ -167,8 +167,17 @@ Bilibili defaults to 5. CLI parsers enforce their documented maxima.
 
 #### Reddit search
 
-Reddit can deny public searches with HTTP 403, including for network security
-reasons. Run `rscraper setup reddit` for configuration guidance. For an
+Reddit can deny direct searches with HTTP 403. To search indexed posts, run
+`rscraper social reddit --web "rust programming" -n 3`. This sends your
+query to DuckDuckGo and may use Bing. It ignores Reddit credentials and
+does not open the posts. Direct search never switches to web search automatically.
+
+Web mode keeps distinct Reddit threads and removes tracking parameters.
+It returns the web search JSON format with the provider, titles, URLs
+and snippets. Reddit scores and authors are unavailable in this mode.
+The index can contain fewer matches than requested.
+
+Run `rscraper setup reddit` for direct search configuration guidance. For an
 [approved Reddit Data API client](https://support.reddithelp.com/hc/en-us/articles/16160319875092-Reddit-Data-API-Wiki),
 set both variables below in the CLI process environment. Keep access tokens
 out of command arguments, logs, and source control.

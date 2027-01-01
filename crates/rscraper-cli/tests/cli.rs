@@ -149,7 +149,34 @@ fn reddit_setup_explains_oauth_without_installing_placeholder_credentials() {
     let steps = value["steps"].to_string();
     assert!(steps.contains("RSCRAPER_REDDIT_ACCESS_TOKEN"));
     assert!(steps.contains("RSCRAPER_REDDIT_USERNAME"));
+    assert!(steps.contains("--web"));
+    assert!(steps.contains("DuckDuckGo") && steps.contains("Bing"));
     assert!(!directory.path().join("reddit.cookies.txt").exists());
+}
+
+#[test]
+fn reddit_web_validates_input_without_requiring_reddit_credentials() {
+    for (query, count, expected) in [
+        ("   ", "2", "query cannot be empty"),
+        ("rust", "0", "result count"),
+        ("rust", "21", "result count"),
+    ] {
+        let output = rscraper()
+            .env("RSCRAPER_REDDIT_ACCESS_TOKEN", "token-sentinel")
+            .env_remove("RSCRAPER_REDDIT_USERNAME")
+            .args(["--json", "social", "reddit", "--web", query, "-n", count])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["error"]["code"], "invalid_input");
+        assert!(value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(expected));
+        assert!(!value.to_string().contains("token-sentinel"));
+        assert!(output.stderr.is_empty());
+    }
 }
 
 #[test]

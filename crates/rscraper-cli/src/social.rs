@@ -456,6 +456,88 @@ pub async fn reddit(context: &AppContext, query: &str, count: usize) -> Result<R
     parse_reddit_page(page.status, &page.url, &page.html, query, count)
 }
 
+/// Search the public web index without reading Reddit credentials or opening posts.
+pub async fn reddit_web(
+    context: &AppContext,
+    query: &str,
+    count: usize,
+) -> Result<web::SearchResponse> {
+    validate_query_count(query, count)?;
+    let query = query.trim();
+    let scoped = format!("site:www.reddit.com/r/ {query}");
+    let mut response = web::search(context, &scoped, web::MAX_SEARCH_RESULTS, false).await?;
+    response.query = query.to_owned();
+    response.results = reddit_web_posts(response.results, count);
+    response.count = response.results.len();
+    Ok(response)
+}
+
+fn reddit_web_posts(
+    hits: impl IntoIterator<Item = web::SearchHit>,
+    count: usize,
+) -> Vec<web::SearchHit> {
+    // Search engines also return subreddit listings and multiple links to a thread.
+    let mut seen = std::collections::HashSet::new();
+    hits.into_iter()
+        .filter_map(|mut hit| {
+            let url = reddit_search_destination(hit.url)?;
+            if !http_url(&url)
+                || url.scheme() != "https"
+                || url.port().is_some()
+                || !matches!(
+                    url.host_str(),
+                    Some("www.reddit.com" | "reddit.com" | "old.reddit.com")
+                )
+            {
+                return None;
+            }
+            let (community, rest) = url.path().strip_prefix("/r/")?.split_once("/comments/")?;
+            let id = rest.split('/').next()?;
+            if community.is_empty()
+                || !community
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                || id.is_empty()
+                || !id.bytes().all(|b| b.is_ascii_alphanumeric())
+            {
+                return None;
+            }
+            let id = id.to_ascii_lowercase();
+            if !seen.insert(id.clone()) {
+                return None;
+            }
+            // Rebuild from validated components, dropping tracking, slug and comment IDs.
+            hit.url = Url::parse(&format!(
+                "https://www.reddit.com/r/{community}/comments/{id}/"
+            ))
+            .ok()?;
+            Some(hit)
+        })
+        .take(count)
+        .collect()
+}
+
+// Decode at most one Bing link locally, then validate it like a direct result.
+fn reddit_search_destination(url: Url) -> Option<Url> {
+    use base64::{engine::general_purpose::URL_SAFE_PAD_INDIFFERENT, Engine as _};
+
+    if url.host_str() != Some("www.bing.com") {
+        return Some(url);
+    }
+    if !http_url(&url) || url.scheme() != "https" || url.port().is_some() || url.path() != "/ck/a" {
+        return None;
+    }
+    let mut targets = url.query_pairs().filter(|(key, _)| key == "u");
+    let (_, value) = targets.next()?;
+    if targets.next().is_some() {
+        return None;
+    }
+    let bytes = URL_SAFE_PAD_INDIFFERENT
+        .decode(value.strip_prefix("a1")?)
+        .ok()?;
+    Url::parse(std::str::from_utf8(&bytes).ok()?).ok()
+}
+
 fn reddit_request(
     config_dir: &std::path::Path,
     query: &str,
@@ -655,7 +737,8 @@ pub fn setup(context: &AppContext, platform: &str) -> Result<SetupResponse> {
         "reddit" => (
             "optional",
             vec![
-                "Reddit may block public search. Use an approved Reddit Data API application.".into(),
+                "For indexed posts, use `rscraper social reddit --web <QUERY>`. This sends the query to DuckDuckGo and may use Bing. No Reddit credentials are needed.".into(),
+                "Reddit may block direct search (HTTP 403). For OAuth, use an approved Reddit Data API application.".into(),
                 "Set RSCRAPER_REDDIT_ACCESS_TOKEN to an OAuth access token with read scope.".into(),
                 "Set RSCRAPER_REDDIT_USERNAME to the app developer's username without /u/.".into(),
             ],
@@ -1025,6 +1108,85 @@ mod tests {
         assert_eq!(result.results[1].title, "Video 6");
         assert_eq!(result.results[1].description, "Search snippet");
         assert!(result.results[1].author.is_empty());
+    }
+
+    #[test]
+    fn reddit_web_keeps_distinct_posts_in_search_order_before_applying_limit() {
+        let html = r#"
+            <div class="result"><a class="result__a" href="https://www.reddit.com/r/rust/hot/">Listing</a></div>
+            <div class="result"><a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.reddit.com%2Fr%2Frust%2Fcomments%2Fabc123%2Fpost%2F%3Futm_source%3Dtracking%23fragment">First</a><div class="result__snippet">A snippet.</div></div>
+            <div class="result"><a class="result__a" href="https://old.reddit.com/r/rust/comments/abc123/post/xyz/">Comment on first</a></div>
+            <div class="result"><a class="result__a" href="https://reddit.com/r/learn_rust/comments/def456/">Second</a></div>
+            <div class="result"><a class="result__a" href="https://www.reddit.com/r/rust/comments/ghi789/">Third</a></div>
+        "#;
+        let hits = web::parse_duckduckgo_results(html, web::MAX_SEARCH_RESULTS).unwrap();
+        let posts = reddit_web_posts(hits, 2);
+        assert_eq!(posts.len(), 2);
+        assert_eq!(posts[0].title, "First");
+        assert_eq!(posts[0].snippet, "A snippet.");
+        assert_eq!(
+            posts[0].url.as_str(),
+            "https://www.reddit.com/r/rust/comments/abc123/"
+        );
+        assert_eq!(posts[1].title, "Second");
+        assert_eq!(
+            posts[1].url.as_str(),
+            "https://www.reddit.com/r/learn_rust/comments/def456/"
+        );
+        assert!(posts.iter().all(|post| post.markdown.is_none()));
+    }
+
+    #[test]
+    fn reddit_web_checks_the_destination_of_bing_links_without_following_them() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
+        let post = URL_SAFE_NO_PAD
+            .encode("https://www.reddit.com/r/rust/comments/abc123/topic/?tracking=1");
+        let foreign =
+            URL_SAFE_NO_PAD.encode("https://www.reddit.com.example.org/r/rust/comments/abc123/");
+        let html = format!(
+            r#"
+            <li class="b_algo"><h2><a href="https://example.com/ck/a?u=a1{post}">Impostor</a></h2></li>
+            <li class="b_algo"><h2><a href="https://www.bing.com/ck/a?u=a1{foreign}">Foreign</a></h2></li>
+            <li class="b_algo"><h2><a href="https://www.bing.com/ck/a?u=a1{post}&amp;u=a1{foreign}">Ambiguous</a></h2></li>
+            <li class="b_algo"><h2><a href="https://www.bing.com/ck/a?u=a1!!">Malformed</a></h2></li>
+            <li class="b_algo"><h2><a href="https://www.bing.com/ck/a?!&amp;u=a1{post}&amp;ntb=1">Indexed post</a></h2></li>
+        "#
+        );
+        let hits = web::parse_bing_results(&html, 10).unwrap();
+        let posts = reddit_web_posts(hits, 3);
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].title, "Indexed post");
+        assert_eq!(
+            posts[0].url.as_str(),
+            "https://www.reddit.com/r/rust/comments/abc123/"
+        );
+    }
+
+    #[test]
+    fn reddit_web_rejects_spoofed_origins_non_posts_and_malformed_ids() {
+        let urls = [
+            "https://www.reddit.com.example.org/r/rust/comments/abc123/",
+            "https://untrusted.reddit.com/r/rust/comments/abc123/",
+            "https://user:secret@www.reddit.com/r/rust/comments/abc123/",
+            "https://www.reddit.com:8443/r/rust/comments/abc123/",
+            "http://www.reddit.com/r/rust/comments/abc123/",
+            "https://www.reddit.com/r/rust/",
+            "https://www.reddit.com/r/rust/comments/",
+            "https://www.reddit.com/r/rust/comments/abc%2Fdef/",
+            "https://www.reddit.com/r/rust/comments/abc.json",
+            "https://www.reddit.com/r//comments/abc/",
+            "https://www.reddit.com/r/a+b/comments/abc/",
+            "https://www.reddit.com/user/profile/comments/abc/",
+        ];
+        let hits = urls.into_iter().map(|url| web::SearchHit {
+            title: "Invalid".into(),
+            url: url.parse().unwrap(),
+            snippet: String::new(),
+            markdown: None,
+            scrape_error: None,
+        });
+        assert!(reddit_web_posts(hits, 10).is_empty());
     }
 
     #[test]
