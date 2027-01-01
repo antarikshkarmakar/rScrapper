@@ -414,6 +414,37 @@ impl ProxyClientPool {
 }
 
 impl FetchClient {
+    /// POST JSON in request mode with the same network and response limits as
+    /// a raw fetch. Reject redirects so the body cannot be forwarded.
+    pub async fn post_json_one_hop(
+        &self,
+        request: FetchRequest,
+        body: &serde_json::Value,
+    ) -> Result<RawResponse> {
+        if request.mode != FetchMode::Request {
+            return Err(Error::InvalidInput(
+                "JSON POST requires request mode".into(),
+            ));
+        }
+        tokio::time::timeout(self.inner.limits.request_timeout, async {
+            let response = self.send_request(&request, Some(body)).await?;
+            if response.status().is_redirection() {
+                return Err(Error::Policy("JSON POST redirects are not allowed".into()));
+            }
+            match self
+                .response_from_response(request.url, response, ResponseFormat::RawBytes)
+                .await?
+            {
+                FetchResult::Raw(response) => Ok(response),
+                FetchResult::Page(_) => unreachable!("raw POST returned decoded page"),
+            }
+        })
+        .await
+        .map_err(|_| Error::Timeout {
+            operation: "request",
+        })?
+    }
+
     /// Start a builder with public-network policy and default limits.
     pub fn builder() -> FetchClientBuilder {
         FetchClientBuilder::default()
@@ -653,21 +684,31 @@ impl FetchClient {
         }
     }
 
-    async fn send_http_hop(&self, request: FetchRequest) -> Result<HttpHop> {
-        self.preflight_request(&request)?;
+    async fn send_request(
+        &self,
+        request: &FetchRequest,
+        json: Option<&serde_json::Value>,
+    ) -> Result<reqwest::Response> {
+        self.preflight_request(request)?;
         let client = self.client_for_proxy(request.proxy.as_ref())?;
         if let Some(proxy) = &request.proxy {
             self.validate_proxied_destination(&request.url, proxy)
                 .await?;
         }
 
-        let response = client
-            .get(request.url.clone())
+        let builder = match json {
+            Some(body) => client.post(request.url.clone()).json(body),
+            None => client.get(request.url.clone()),
+        };
+        builder
             .headers(request.headers.clone())
             .send()
             .await
-            .map_err(map_transport_error)?;
+            .map_err(map_transport_error)
+    }
 
+    async fn send_http_hop(&self, request: FetchRequest) -> Result<HttpHop> {
+        let response = self.send_request(&request, None).await?;
         if is_followed_redirect(response.status().as_u16()) {
             if let Some(location) = response.headers().get(LOCATION) {
                 let location = location

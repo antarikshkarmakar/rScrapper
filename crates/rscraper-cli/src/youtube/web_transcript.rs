@@ -1,5 +1,5 @@
 //! Opt-in public transcripts. Only a validated video ID leaves the YouTube flow.
-use super::{is_valid_video_id, CaptionsUnavailable, TranscriptTooLong, MAX_CAPTION_CHARS};
+use super::{is_valid_video_id, CaptionsUnavailable, TranscriptText};
 use crate::{context::AppContext, web};
 use anyhow::Result;
 use rscraper_core::{Error, FetchRequest, FetchStep};
@@ -46,32 +46,20 @@ fn parse_transcript(html: &str, id: &str) -> Result<String> {
     let paragraphs =
         Selector::parse(".prose .whitespace-pre-line .overflow-auto > div.your-tailwind-classes")
             .expect("valid transcript selector");
-    let mut text = String::new();
-    let mut chars = 0;
+    let mut text = TranscriptText::default();
     for block in document.select(&paragraphs) {
         if block.child_elements().next().is_some() {
             return Err(layout_error().into());
         }
-        let mut separator = if text.is_empty() { "" } else { "\n" };
-        for word in block.text().flat_map(str::split_whitespace) {
-            chars += separator.len() + word.chars().count();
-            if chars > MAX_CAPTION_CHARS {
-                return Err(TranscriptTooLong.into());
-            }
-            text.push_str(separator);
-            text.push_str(word);
-            separator = " ";
-        }
+        text.push(block.text().flat_map(str::split_whitespace))?;
     }
-    if text.is_empty() {
-        return Err(CaptionsUnavailable.into());
-    }
-    Ok(text)
+    text.finish().ok_or_else(|| CaptionsUnavailable.into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::youtube::{TranscriptTooLong, MAX_CAPTION_CHARS};
 
     const ID: &str = "abc_def-123";
 

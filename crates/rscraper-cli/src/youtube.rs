@@ -1,5 +1,6 @@
 //! YouTube without an API key: subtitles + video search via public pages.
 
+mod panel;
 mod web_transcript;
 
 use crate::{context::AppContext, web};
@@ -117,11 +118,38 @@ impl std::fmt::Display for TranscriptTooLong {
 
 impl std::error::Error for TranscriptTooLong {}
 
+/// Normalize paragraphs and count Unicode characters once across all segments.
+#[derive(Default)]
+struct TranscriptText {
+    text: String,
+    chars: usize,
+}
+
+impl TranscriptText {
+    fn push<'a>(&mut self, words: impl Iterator<Item = &'a str>) -> Result<()> {
+        let mut separator = if self.text.is_empty() { "" } else { "\n" };
+        for word in words {
+            self.chars += separator.len() + word.chars().count();
+            if self.chars > MAX_CAPTION_CHARS {
+                return Err(TranscriptTooLong.into());
+            }
+            self.text.push_str(separator);
+            self.text.push_str(word);
+            separator = " ";
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Option<String> {
+        (!self.text.is_empty()).then_some(self.text)
+    }
+}
+
 pub async fn subs_with_context(context: &AppContext, video: &str, json_out: bool) -> Result<()> {
     subs_with_options(context, video, json_out, false).await
 }
 
-/// Use Scribe only when explicitly requested and YouTube returned no text.
+/// Optionally try YouTube's transcript panel, then Scribe, after empty captions.
 pub async fn subs_with_options(
     context: &AppContext,
     video: &str,
@@ -141,12 +169,18 @@ pub async fn subs_with_options(
     let sources = caption_sources(&page.html)?;
     let native = first_transcript(&id, &sources.tracks, |url| fetch_transcript(context, url)).await;
     if sources.use_web(allow_web, &id, &native) {
-        let (source, transcript) = web_transcript::fetch(context, &id).await?;
+        let (provider, source, transcript) = match panel::fetch(context, &page.html, &id).await? {
+            Some(text) => ("youtube.com", watch.clone(), text),
+            None => {
+                let (url, text) = web_transcript::fetch(context, &id).await?;
+                ("pickscribe.com", url.to_string(), text)
+            }
+        };
         return web::emit(
             json_out,
             &json!({
                 "video": id, "url": watch, "subtitles": transcript,
-                "source": "pickscribe.com", "source_url": source,
+                "source": provider, "source_url": source,
             }),
             &format!("Public transcript from {source}\n\n{transcript}"),
         );
@@ -210,7 +244,7 @@ async fn fetch_transcript(context: &AppContext, url: Url) -> CoreResult<String> 
     parse_transcript_response(&response)
 }
 
-fn parse_transcript_response(response: &rscraper_core::RawResponse) -> CoreResult<String> {
+fn caption_response_bytes(response: &rscraper_core::RawResponse) -> CoreResult<&[u8]> {
     let mut public_url = response.url.clone();
     public_url.set_query(None);
     public_url.set_fragment(None);
@@ -219,11 +253,15 @@ fn parse_transcript_response(response: &rscraper_core::RawResponse) -> CoreResul
         &public_url,
         response.rate_limit.retry_after_secs,
     )?;
-    let bytes = response
+    Ok(response
         .bytes
         .strip_prefix(b"\xef\xbb\xbf")
         .unwrap_or(&response.bytes)
-        .trim_ascii();
+        .trim_ascii())
+}
+
+fn parse_transcript_response(response: &rscraper_core::RawResponse) -> CoreResult<String> {
+    let bytes = caption_response_bytes(response)?;
     match bytes.first() {
         None => Ok(String::new()),
         Some(b'<') => parse_xml_captions(bytes),

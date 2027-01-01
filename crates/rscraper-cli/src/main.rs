@@ -60,7 +60,7 @@ enum YoutubeCmd {
     /// Pull subtitles/transcript for a video URL or ID.
     Subs {
         video: String,
-        /// If YouTube returns no text, send the video ID to pickscribe.com for a public transcript.
+        /// After empty captions, try YouTube's transcript panel, then send the video ID to pickscribe.com if needed.
         #[arg(long)]
         web: bool,
     },

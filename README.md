@@ -217,16 +217,19 @@ track can still return no text. In that case the CLI exits unsuccessfully
 with JSON error code `captions_unavailable`. HTTP and parsing errors stop
 the operation immediately.
 
-Use `rscraper youtube subs --web <VIDEO>` to try a public Scribe transcript
-if all native requests succeed with no text. YouTube must identify the same
-video as playable, public and listed. The fallback sends only the video ID
-to `https://pickscribe.com/v/<ID>`, discards input query parameters and
-does not follow redirects. Plain text output names the source. JSON adds
-`source` and `source_url` to the usual `video`, `url` and `subtitles` fields
-when Scribe supplies the text. Third-party transcripts may be incomplete
-or inaccurate. If Scribe has no transcript, the CLI still reports
-`captions_unavailable`. Without `--web`, and for `rscraper get`, subtitles
-come only from YouTube.
+With `rscraper youtube subs --web <VIDEO>`, empty caption responses trigger
+a check for YouTube’s **Show transcript** panel. YouTube must identify the
+requested video as playable, public and listed. If the panel is absent or
+empty, the CLI sends only the video ID to `https://pickscribe.com/v/<ID>`
+for a public transcript. Neither fallback follows redirects. HTTP errors
+and malformed panel responses stop the operation.
+
+Plain text output names the fallback source. JSON adds `source`
+(`youtube.com` or `pickscribe.com`) and `source_url` to the usual `video`,
+`url` and `subtitles` fields. Third-party transcripts may be incomplete
+or inaccurate. If neither source has text, the CLI still reports
+`captions_unavailable`. Without `--web`, and for `rscraper get`, the CLI
+uses only YouTube’s caption tracks and timed-text endpoints.
 
 ### `rscraper-api`
 

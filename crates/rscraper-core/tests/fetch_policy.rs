@@ -746,6 +746,45 @@ async fn cross_origin_redirect_strips_standard_and_marked_sensitive_headers() {
 }
 
 #[tokio::test]
+async fn json_post_enforces_destination_policy_and_response_size() {
+    let (server, requests) =
+        TestServer::spawn_recording([("/large", TestResponse::html(200, vec![b'x'; 1025]))]).await;
+    let body = serde_json::json!({"query":"fixture"});
+    let request = request_for(&server, "/large");
+    let public = FetchClient::builder().build().unwrap();
+    assert!(matches!(
+        public.post_json_one_hop(request.clone(), &body).await,
+        Err(Error::Policy(_))
+    ));
+    assert!(requests.lock().unwrap().is_empty());
+    assert!(matches!(
+        private_client(short_limits())
+            .post_json_one_hop(request, &body)
+            .await,
+        Err(Error::BodyLimit { limit: 1024 })
+    ));
+}
+
+#[tokio::test]
+async fn json_post_never_replays_a_body_or_follows_a_redirect() {
+    let (server, requests) = TestServer::spawn_recording([
+        ("/start", TestResponse::redirect("/final")),
+        ("/final", TestResponse::html(200, "unexpected")),
+    ])
+    .await;
+    let result = private_client(short_limits())
+        .post_json_one_hop(
+            request_for(&server, "/start"),
+            &serde_json::json!({"query":"fixture"}),
+        )
+        .await;
+    assert!(matches!(result, Err(Error::Policy(_))));
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].headers["content-type"], "application/json");
+}
+
+#[tokio::test]
 async fn one_hop_fetch_stops_before_the_redirect_target_and_preserves_header_policy() {
     let (destination, destination_requests) =
         TestServer::spawn_recording([("/final", TestResponse::html(200, "arrived"))]).await;
