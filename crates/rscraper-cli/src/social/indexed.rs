@@ -143,6 +143,7 @@ fn xiaohongshu_note(host: &str, path: &str) -> Option<(String, Url)> {
     }
     let id = path
         .strip_prefix("/explore/")
+        .or_else(|| path.strip_prefix("/search_result/"))
         .or_else(|| path.strip_prefix("/discovery/item/"))?;
     if id.len() != 24 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
         return None;
@@ -153,13 +154,20 @@ fn xiaohongshu_note(host: &str, path: &str) -> Option<(String, Url)> {
 }
 
 fn linkedin_profile(host: &str, path: &str) -> Option<(String, Url)> {
-    let regional = host
-        .strip_suffix(".linkedin.com")
-        .is_some_and(|sub| sub.len() == 2 && sub.bytes().all(|c| c.is_ascii_alphabetic()));
+    let two_letters = |code: &str| code.len() == 2 && code.bytes().all(|b| b.is_ascii_alphabetic());
+    let regional = host.strip_suffix(".linkedin.com").is_some_and(two_letters);
     if !matches!(host, "linkedin.com" | "www.linkedin.com") && !regional {
         return None;
     }
-    let slug = percent_encoding::percent_decode_str(path.strip_prefix("/in/")?)
+    // Language versions such as /in/name/es refer to the same profile.
+    // Split before decoding so escaped separators never create valid subpaths.
+    let path = path.strip_prefix("/in/")?;
+    let slug = match path.split_once('/') {
+        Some((slug, language)) if two_letters(language) => slug,
+        Some(_) => return None,
+        None => path,
+    };
+    let slug = percent_encoding::percent_decode_str(slug)
         .decode_utf8()
         .ok()?;
     if !slug.chars().any(char::is_alphanumeric)
@@ -253,6 +261,56 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].title, "Valid");
         assert_eq!(results[0].url.as_str(), "https://x.com/user/status/321");
+    }
+
+    #[test]
+    fn social_web_accepts_note_permalinks_but_not_search_pages() {
+        let mut linked_note = hit(
+            "https://www.xiaohongshu.com/search_result/0123456789ABCDEF01234567/?xsec_token=secret#share",
+        );
+        linked_note.title = "First match".into();
+        let notes = Xiaohongshu.filter(
+            vec![
+                hit("https://www.xiaohongshu.com/search_result?keyword=tea"),
+                hit("https://www.xiaohongshu.com/search_result/tea"),
+                hit("https://www.xiaohongshu.com/search_result/0123456789abcdef01234567/more"),
+                linked_note,
+                hit("https://www.xiaohongshu.com/explore/0123456789abcdef01234567"),
+            ],
+            3,
+        );
+        assert_eq!(notes.len(), 1);
+        assert_eq!(
+            notes[0].url.as_str(),
+            "https://www.xiaohongshu.com/explore/0123456789abcdef01234567"
+        );
+        assert_eq!(notes[0].title, "First match");
+    }
+
+    #[test]
+    fn social_web_accepts_localized_profiles_and_rejects_other_subpages() {
+        let profiles = Linkedin.filter(
+            vec![
+                hit("https://www.linkedin.com/in/bad/details"),
+                hit("https://www.linkedin.com/in/bad/en/more"),
+                hit("https://www.linkedin.com/in/bad/%2F"),
+                hit("https://www.linkedin.com/in/bad%2Fes"),
+                hit("https://www.linkedin.com/in/bad/42"),
+                hit("https://ca.linkedin.com/in/ren%C3%A9-test/fr/?trk=private"),
+                hit("https://www.linkedin.com/in/rené-test"),
+                hit("https://www.linkedin.com/in/another-profile/es"),
+            ],
+            5,
+        );
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(
+            profiles[0].url.as_str(),
+            "https://www.linkedin.com/in/ren%C3%A9-test/"
+        );
+        assert_eq!(
+            profiles[1].url.as_str(),
+            "https://www.linkedin.com/in/another-profile/"
+        );
     }
 
     #[test]

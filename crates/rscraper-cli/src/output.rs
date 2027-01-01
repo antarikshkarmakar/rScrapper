@@ -142,6 +142,44 @@ pub fn render_read(response: &web::ReadResponse) -> String {
     response.markdown.clone()
 }
 
+/// Keep a manual search option separate from the verified index hits.
+#[derive(Serialize)]
+pub struct IndexedSearch<'a> {
+    #[serde(flatten)]
+    response: &'a web::SearchResponse,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    manual_search_url: Option<url::Url>,
+}
+
+impl<'a> IndexedSearch<'a> {
+    pub fn new(platform: social::WebPlatform, response: &'a web::SearchResponse) -> Self {
+        use social::WebPlatform::{Linkedin, Xiaohongshu};
+        let manual_search_url = match platform {
+            Xiaohongshu if response.results.is_empty() => {
+                Some(social::xiaohongshu_search_url(&response.query))
+            }
+            Linkedin if response.results.is_empty() => {
+                Some(social::linkedin_search_url(&response.query))
+            }
+            _ => None,
+        };
+        Self {
+            response,
+            manual_search_url,
+        }
+    }
+
+    pub fn render(&self) -> String {
+        let mut text = render_search(self.response);
+        if let Some(url) = &self.manual_search_url {
+            text.push_str(&format!(
+                "\nSearch in your browser (sign-in may be required)\n{url}"
+            ));
+        }
+        text
+    }
+}
+
 pub fn render_search(response: &web::SearchResponse) -> String {
     render_search_with_empty_message(response, "No results.")
 }

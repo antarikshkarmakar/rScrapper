@@ -329,8 +329,8 @@ async fn indexed_social(
     let response = platform
         .search_with_endpoints(context, query, count, &web::SearchEndpoints::default())
         .await?;
-    let human = output::render_search(&response);
-    output::emit_value(json, &response, &human)
+    let view = output::IndexedSearch::new(platform, &response);
+    output::emit_value(json, &view, &view.render())
 }
 
 async fn smart_get(

@@ -197,6 +197,12 @@ With `--json`, the response includes the provider and result count. The CLI
 doesn't open the links or use platform cookies. Results can be incomplete
 or empty, and opening a link yourself may require signing in.
 
+Xiaohongshu note links from search results and LinkedIn profiles in
+different languages are grouped by note or profile. If neither index
+finds a matching note or profile, the CLI also prints a link to search
+on the platform itself (`manual_search_url` in JSON). The link contains
+your query. The CLI never opens it or includes it in the result count.
+
 Without `--web`, direct searches and the no-query Twitter timeline still
 require local cookies. Missing cookies never trigger a public search.
 

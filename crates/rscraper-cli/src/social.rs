@@ -619,13 +619,18 @@ pub async fn twitter(context: &AppContext, query: Option<&str>) -> Result<Twitte
     parse_twitter_response(&page.html, query)
 }
 
+pub(crate) fn xiaohongshu_search_url(query: &str) -> Url {
+    let mut url = Url::parse("https://www.xiaohongshu.com/search_result")
+        .expect("static Xiaohongshu search URL is valid");
+    url.query_pairs_mut().append_pair("keyword", query.trim());
+    url
+}
+
 pub async fn xiaohongshu(context: &AppContext, query: &str) -> Result<XiaohongshuResponse> {
     if query.trim().is_empty() {
         return Err(Error::InvalidInput("query cannot be empty".into()));
     }
-    let mut url = Url::parse("https://www.xiaohongshu.com/search_result")
-        .expect("static Xiaohongshu search URL is valid");
-    url.query_pairs_mut().append_pair("keyword", query.trim());
+    let url = xiaohongshu_search_url(query);
     let mut request = FetchRequest::request(url.as_str())?;
     attach_cookie(
         &mut request,
@@ -637,13 +642,18 @@ pub async fn xiaohongshu(context: &AppContext, query: &str) -> Result<Xiaohongsh
     parse_xiaohongshu_response(&page.html, query.trim())
 }
 
+pub(crate) fn linkedin_search_url(query: &str) -> Url {
+    let mut url = Url::parse("https://www.linkedin.com/search/results/people/")
+        .expect("static LinkedIn search URL is valid");
+    url.query_pairs_mut().append_pair("keywords", query.trim());
+    url
+}
+
 pub async fn linkedin(context: &AppContext, query: &str) -> Result<LinkedinResponse> {
     if query.trim().is_empty() {
         return Err(Error::InvalidInput("query cannot be empty".into()));
     }
-    let mut url = Url::parse("https://www.linkedin.com/search/results/people/")
-        .expect("static LinkedIn search URL is valid");
-    url.query_pairs_mut().append_pair("keywords", query.trim());
+    let url = linkedin_search_url(query);
     let mut request = FetchRequest::request(url.as_str())?;
     attach_cookie(
         &mut request,

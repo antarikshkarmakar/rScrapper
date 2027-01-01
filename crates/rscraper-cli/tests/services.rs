@@ -573,6 +573,12 @@ async fn social_web_returns_only_distinct_public_results_without_using_cookies()
             .unwrap();
         assert_eq!(response.provider, "duckduckgo");
         assert_eq!(response.query, "rust & tea");
+        let view = output::IndexedSearch::new(platform, &response);
+        assert!(serde_json::to_value(&view)
+            .unwrap()
+            .get("manual_search_url")
+            .is_none());
+        assert_eq!(view.render(), output::render_search(&response));
         assert_eq!(response.count, 2);
         assert_eq!(response.results.len(), 2);
         assert_eq!(response.results[0].title, "Title 1");
@@ -592,7 +598,8 @@ async fn social_web_tries_bing_if_duckduckgo_only_returns_unrelated_pages() {
     let requests = calls.clone();
     let links = [
         "https://www.bilibili.com/video/BV1fixture01?tracking=secret",
-        "https://uk.linkedin.com/in/fixture/?trk=secret",
+        "https://uk.linkedin.com/in/fixture/es/?trk=secret",
+        "https://www.xiaohongshu.com/search_result/0123456789abcdef01234567?xsec_token=secret",
         "https://old.reddit.com/r/rust/comments/abc123/topic/",
     ];
     let html: String = links
@@ -624,6 +631,10 @@ async fn social_web_tries_bing_if_duckduckgo_only_returns_unrelated_pages() {
     };
     for (platform, expected) in [
         (Linkedin, "https://www.linkedin.com/in/fixture/"),
+        (
+            Xiaohongshu,
+            "https://www.xiaohongshu.com/explore/0123456789abcdef01234567",
+        ),
         (Bilibili, "https://www.bilibili.com/video/BV1fixture01"),
         (Reddit, "https://www.reddit.com/r/rust/comments/abc123/"),
     ] {
@@ -640,6 +651,68 @@ async fn social_web_tries_bing_if_duckduckgo_only_returns_unrelated_pages() {
             .fallback_warning
             .unwrap()
             .contains("no matching links"));
+    }
+}
+
+#[tokio::test]
+async fn social_web_offers_a_separate_search_link_when_both_indexes_miss() {
+    use social::WebPlatform::*;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let requests = calls.clone();
+    let server = TestServer::spawn(move |target, _| {
+        requests.fetch_add(1, Ordering::SeqCst);
+        if target.starts_with("/ddg?") {
+            TestResponse::html(
+                202,
+                r#"<form id="challenge-form" action="/anomaly.js"></form>"#,
+            )
+        } else {
+            TestResponse::html(
+                200,
+                r#"<li class="b_algo"><h2><a href="https://example.org/">Unrelated</a></h2></li>"#,
+            )
+        }
+    })
+    .await;
+    let endpoints = web::SearchEndpoints {
+        duckduckgo: server.url("/ddg"),
+        bing: server.url("/bing"),
+    };
+    let query = "上海 & C++#tea?x=1";
+    for (platform, base, key) in [
+        (
+            Xiaohongshu,
+            "https://www.xiaohongshu.com/search_result",
+            "keyword",
+        ),
+        (
+            Linkedin,
+            "https://www.linkedin.com/search/results/people/",
+            "keywords",
+        ),
+    ] {
+        let response = platform
+            .search_with_endpoints(&local_context(), query, 3, &endpoints)
+            .await
+            .unwrap();
+        let view = output::IndexedSearch::new(platform, &response);
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(json["count"], 0);
+        assert_eq!(json["results"], serde_json::json!([]));
+        assert_eq!(json["provider"], "bing");
+        let warning = json["fallback_warning"].as_str().unwrap();
+        assert!(warning.contains("challenge") && !warning.contains(query));
+        let link = json["manual_search_url"].as_str().unwrap();
+        let mut url = Url::parse(link).unwrap();
+        assert_eq!(
+            url.query_pairs().into_owned().collect::<Vec<_>>(),
+            vec![(key.to_owned(), query.to_owned())]
+        );
+        url.set_query(None);
+        assert_eq!(url.as_str(), base);
+        let human = view.render();
+        assert!(human.contains(link) && human.contains(warning) && human.contains("No results."));
+        assert_eq!(calls.swap(0, Ordering::SeqCst), 2);
     }
 }
 
