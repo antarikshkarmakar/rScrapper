@@ -48,6 +48,10 @@ pub struct BilibiliResponse {
     pub query: String,
     pub count: usize,
     pub results: Vec<BilibiliVideo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -271,6 +275,8 @@ pub fn parse_bilibili_response(
         query: query.trim().to_string(),
         count: results.len(),
         results,
+        provider: None,
+        fallback_warning: None,
     })
 }
 
@@ -465,59 +471,9 @@ pub async fn reddit_web(
     query: &str,
     count: usize,
 ) -> Result<web::SearchResponse> {
-    validate_query_count(query, count)?;
-    let query = query.trim();
-    let scoped = format!("site:www.reddit.com/r/ {query}");
-    let mut response = web::search(context, &scoped, web::MAX_SEARCH_RESULTS, false).await?;
-    response.query = query.to_owned();
-    response.results = reddit_web_posts(response.results, count);
-    response.count = response.results.len();
-    Ok(response)
-}
-
-fn reddit_web_posts(
-    hits: impl IntoIterator<Item = web::SearchHit>,
-    count: usize,
-) -> Vec<web::SearchHit> {
-    // Search engines also return subreddit listings and multiple links to a thread.
-    let mut seen = std::collections::HashSet::new();
-    hits.into_iter()
-        .filter_map(|mut hit| {
-            let url = search_destination(hit.url)?;
-            if !http_url(&url)
-                || url.scheme() != "https"
-                || url.port().is_some()
-                || !matches!(
-                    url.host_str(),
-                    Some("www.reddit.com" | "reddit.com" | "old.reddit.com")
-                )
-            {
-                return None;
-            }
-            let (community, rest) = url.path().strip_prefix("/r/")?.split_once("/comments/")?;
-            let id = rest.split('/').next()?;
-            if community.is_empty()
-                || !community
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                || id.is_empty()
-                || !id.bytes().all(|b| b.is_ascii_alphanumeric())
-            {
-                return None;
-            }
-            let id = id.to_ascii_lowercase();
-            if !seen.insert(id.clone()) {
-                return None;
-            }
-            // Rebuild from validated components, dropping tracking, slug and comment IDs.
-            hit.url = Url::parse(&format!(
-                "https://www.reddit.com/r/{community}/comments/{id}/"
-            ))
-            .ok()?;
-            Some(hit)
-        })
-        .take(count)
-        .collect()
+    WebPlatform::Reddit
+        .search_with_endpoints(context, query, count, &web::SearchEndpoints::default())
+        .await
 }
 
 // Decode at most one Bing link locally, then validate it like a direct result.
@@ -851,48 +807,29 @@ pub async fn bilibili_web(
     query: &str,
     count: usize,
 ) -> Result<BilibiliResponse> {
-    validate_query_count(query, count)?;
-    let query = query.trim();
-    let scoped = format!("site:www.bilibili.com/video/ {query}");
-    let hits = web::search(context, &scoped, web::MAX_SEARCH_RESULTS, false).await?;
-    Ok(bilibili_web_results(hits.results, query, count))
+    let response = WebPlatform::Bilibili
+        .search_with_endpoints(context, query, count, &web::SearchEndpoints::default())
+        .await?;
+    Ok(bilibili_web_results(response))
 }
 
-fn bilibili_web_results(
-    hits: impl IntoIterator<Item = web::SearchHit>,
-    query: &str,
-    count: usize,
-) -> BilibiliResponse {
-    // A search engine can ignore site filters. Never fetch a result or follow a wrapper.
-    let mut seen = std::collections::HashSet::new();
-    let results: Vec<_> = hits
+fn bilibili_web_results(response: web::SearchResponse) -> BilibiliResponse {
+    let results = response
+        .results
         .into_iter()
-        .filter_map(|hit| {
-            let mut url = hit.url;
-            if !http_url(&url) || url.origin().ascii_serialization() != "https://www.bilibili.com" {
-                return None;
-            }
-            let path = url.path().strip_suffix('/').unwrap_or(url.path());
-            let id = canonical_bvid(path.strip_prefix("/video/")?)?;
-            if !seen.insert(id.to_owned()) {
-                return None;
-            }
-            url.set_query(None);
-            url.set_fragment(None);
-            url.path_segments_mut().ok()?.pop_if_empty();
-            Some(BilibiliVideo {
-                title: hit.title,
-                url,
-                author: String::new(),
-                description: hit.snippet,
-            })
+        .map(|hit| BilibiliVideo {
+            title: hit.title,
+            url: hit.url,
+            author: String::new(),
+            description: hit.snippet,
         })
-        .take(count)
         .collect();
     BilibiliResponse {
-        query: query.to_owned(),
-        count: results.len(),
+        query: response.query,
+        count: response.count,
         results,
+        provider: Some(response.provider),
+        fallback_warning: response.fallback_warning,
     }
 }
 
@@ -1085,6 +1022,58 @@ mod tests {
     }
 
     #[test]
+    fn social_web_validates_wrapped_bilibili_links_before_limiting() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        let wrapped = |target: &str| {
+            format!(
+                "https://www.bing.com/ck/a?u=a1{}",
+                URL_SAFE_NO_PAD.encode(target)
+            )
+        };
+        let valid = wrapped("https://www.bilibili.com/video/BV1fixture01/?tracking=secret");
+        let urls = [
+            wrapped("https://www.bilibili.com.example.org/video/BV1fixture01"),
+            wrapped("https://user:secret@www.bilibili.com/video/BV1fixture01"),
+            wrapped(&valid),
+            format!("{valid}&amp;u=a1other"),
+            valid,
+            "https://www.bilibili.com/video/BV1fixture01".into(),
+            "https://www.bilibili.com/video/BV1fixture02".into(),
+        ];
+        let html: String = urls
+            .iter()
+            .enumerate()
+            .map(|(i, url)| {
+                format!(r#"<li class="b_algo"><h2><a href="{url}">Video {i}</a></h2></li>"#)
+            })
+            .collect();
+        let hits = web::parse_bing_results(&html, 20).unwrap();
+        let results = WebPlatform::Bilibili.filter(hits, 2);
+        let response = bilibili_web_results(web::SearchResponse {
+            query: "rust".into(),
+            count: results.len(),
+            results,
+            provider: "bing",
+            fallback_warning: Some("DuckDuckGo returned a challenge page".into()),
+        });
+        assert_eq!(response.provider, Some("bing"));
+        let json = serde_json::to_value(&response).unwrap();
+        assert_eq!(json["provider"], "bing");
+        assert_eq!(
+            json["fallback_warning"],
+            "DuckDuckGo returned a challenge page"
+        );
+        assert!(crate::output::render_bilibili(&response).contains("challenge"));
+        assert_eq!(response.count, 2);
+        assert_eq!(response.results[0].title, "Video 4");
+        assert_eq!(
+            response.results[0].url.as_str(),
+            "https://www.bilibili.com/video/BV1fixture01"
+        );
+        assert_eq!(response.results[1].title, "Video 6");
+    }
+
+    #[test]
     fn bilibili_web_filters_and_deduplicates_before_limiting_results() {
         let urls = [
             "https://www.bilibili.com.evil.example/video/BV1fixture01",
@@ -1106,7 +1095,14 @@ mod tests {
                 markdown: None,
                 scrape_error: None,
             });
-        let result = bilibili_web_results(hits, "rust", 2);
+        let results = WebPlatform::Bilibili.filter(hits.collect(), 2);
+        let result = bilibili_web_results(web::SearchResponse {
+            query: "rust".into(),
+            count: results.len(),
+            results,
+            provider: "duckduckgo",
+            fallback_warning: None,
+        });
         assert_eq!(result.count, 2);
         assert_eq!(result.results.len(), 2);
         assert_eq!(result.results[0].title, "Video 4");
@@ -1129,7 +1125,7 @@ mod tests {
             <div class="result"><a class="result__a" href="https://www.reddit.com/r/rust/comments/ghi789/">Third</a></div>
         "#;
         let hits = web::parse_duckduckgo_results(html, web::MAX_SEARCH_RESULTS).unwrap();
-        let posts = reddit_web_posts(hits, 2);
+        let posts = WebPlatform::Reddit.filter(hits, 2);
         assert_eq!(posts.len(), 2);
         assert_eq!(posts[0].title, "First");
         assert_eq!(posts[0].snippet, "A snippet.");
@@ -1163,7 +1159,7 @@ mod tests {
         "#
         );
         let hits = web::parse_bing_results(&html, 10).unwrap();
-        let posts = reddit_web_posts(hits, 3);
+        let posts = WebPlatform::Reddit.filter(hits, 3);
         assert_eq!(posts.len(), 1);
         assert_eq!(posts[0].title, "Indexed post");
         assert_eq!(
@@ -1195,7 +1191,7 @@ mod tests {
             markdown: None,
             scrape_error: None,
         });
-        assert!(reddit_web_posts(hits, 10).is_empty());
+        assert!(WebPlatform::Reddit.filter(hits.collect(), 10).is_empty());
     }
 
     #[test]

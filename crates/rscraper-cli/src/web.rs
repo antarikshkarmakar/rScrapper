@@ -100,44 +100,69 @@ pub async fn search_with_endpoints(
     scrape: bool,
     endpoints: &SearchEndpoints,
 ) -> Result<SearchResponse> {
+    let mut response =
+        search_filtered(context, query, count, endpoints, std::convert::identity).await?;
+    if scrape {
+        response.results = scrape_hits(context, response.results).await;
+    }
+    Ok(response)
+}
+
+/// Decide whether the primary index answered the query *after* applying the
+/// caller's destination rules. Never fetch the result URLs here.
+pub(crate) async fn search_filtered(
+    context: &AppContext,
+    query: &str,
+    count: usize,
+    endpoints: &SearchEndpoints,
+    filter: impl Fn(Vec<SearchHit>) -> Vec<SearchHit>,
+) -> Result<SearchResponse> {
     validate_search_input(query, count)?;
     let query = query.trim();
     let primary_url = search_url(&endpoints.duckduckgo, query, None);
+    let failure = |error| format!("DuckDuckGo primary failed ({})", sanitized_error(&error));
     let primary = fetch_search_html(context, primary_url)
         .await
-        .and_then(|html| parse_duckduckgo_results(&html, count));
-
-    let (provider, hits, fallback_warning) = match primary {
-        Ok(hits) if !hits.is_empty() => ("duckduckgo", hits, None),
-        Ok(_) => {
-            let warning =
-                Some("DuckDuckGo returned a confirmed empty result set; used Bing fallback".into());
-            let url = search_url(&endpoints.bing, query, Some(count));
-            let html = fetch_search_html(context, url).await?;
-            ("bing", parse_bing_results(&html, count)?, warning)
+        .map_err(failure)
+        .and_then(|html| {
+            if html.contains("id=\"challenge-form\"") && html.contains("/anomaly.js") {
+                return Err("DuckDuckGo returned a challenge page".to_owned());
+            }
+            let hits = parse_duckduckgo_results(&html, count).map_err(failure)?;
+            if hits.is_empty() {
+                return Err("DuckDuckGo returned a confirmed empty result set".into());
+            }
+            Ok(filter(hits))
+        });
+    let reason = match primary {
+        Ok(results) if !results.is_empty() => {
+            return Ok(SearchResponse {
+                query: query.to_owned(),
+                count: results.len(),
+                results,
+                provider: "duckduckgo",
+                fallback_warning: None,
+            });
         }
-        Err(error) => {
-            let warning = Some(format!(
-                "DuckDuckGo primary failed ({}); used Bing fallback",
-                sanitized_error(&error)
-            ));
-            let url = search_url(&endpoints.bing, query, Some(count));
-            let html = fetch_search_html(context, url).await?;
-            ("bing", parse_bing_results(&html, count)?, warning)
-        }
+        Ok(_) => "DuckDuckGo returned no matching links".into(),
+        Err(reason) => reason,
     };
 
-    let results = if scrape {
-        scrape_hits(context, hits).await
-    } else {
-        hits
-    };
+    let url = search_url(&endpoints.bing, query, Some(count));
+    let html = fetch_search_html(context, url).await?;
+    let hits = parse_bing_results(&html, count)?;
+    let had_hits = !hits.is_empty();
+    let results = filter(hits);
+    let mut warning = format!("{reason}. Used Bing fallback.");
+    if had_hits && results.is_empty() {
+        warning.push_str(" Bing returned no matching links.");
+    }
     Ok(SearchResponse {
-        query: query.to_string(),
+        query: query.to_owned(),
         count: results.len(),
         results,
-        provider,
-        fallback_warning,
+        provider: "bing",
+        fallback_warning: Some(warning),
     })
 }
 

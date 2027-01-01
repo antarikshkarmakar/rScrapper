@@ -166,6 +166,19 @@ rscraper doctor [--json] [--live]
 `get`, search and Bilibili default to 5 results. GitHub issues and Reddit
 default to 10.
 
+#### How social web search handles missing results
+
+With `social ... --web`, the CLI checks each link before deciding whether
+DuckDuckGo found a match. If the index returns only unrelated links, an
+empty page of results, a challenge or an error, the CLI tries Bing once.
+It decodes supported Bing links locally and checks the destination without
+visiting it. A single valid DuckDuckGo match is enough to skip Bing.
+
+If both indexes miss the requested type of page, the result count can be
+zero. Check the warning in the terminal or `fallback_warning` in JSON for
+the reason. A search challenge or unrelated results say nothing about
+whether the platform itself has matches.
+
 #### Twitter/X, Xiaohongshu and LinkedIn without cookies
 
 Use `--web` to find indexed X posts, Xiaohongshu notes or LinkedIn profiles.
@@ -223,11 +236,10 @@ send your query to other providers. Run `rscraper setup bilibili` for help.
 
 To search publicly indexed videos, use
 `rscraper social bilibili --web "rust" -n 3`. This sends the query to
-DuckDuckGo and may use Bing. The CLI keeps only distinct, direct
+DuckDuckGo and may use Bing. The CLI keeps only distinct, canonical
 `https://www.bilibili.com/video/BV…` links and does not open them.
 Web results use search snippets for descriptions and leave the author
-empty. Index coverage varies, so an empty web result does not mean
-Bilibili has no matching videos.
+empty. Web JSON includes `provider` and, when Bing is used, `fallback_warning`.
 
 #### YouTube subtitles
 

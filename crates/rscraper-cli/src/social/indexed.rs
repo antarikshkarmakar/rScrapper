@@ -1,12 +1,14 @@
-use super::{http_url, search_destination, validate_query_count};
+use super::{canonical_bvid, http_url, search_destination, validate_query_count};
 use crate::{context::AppContext, web};
 use rscraper_core::Result;
 use std::collections::HashSet;
 use url::Url;
 
-/// Public index searches that do not read the authenticated adapters' cookie files.
+/// Public index searches that do not read platform credentials.
 #[derive(Clone, Copy, Debug)]
 pub enum WebPlatform {
+    Reddit,
+    Bilibili,
     Twitter,
     Xiaohongshu,
     Linkedin,
@@ -23,23 +25,28 @@ impl WebPlatform {
         validate_query_count(query, count)?;
         let query = query.trim();
         let scope = match self {
+            Self::Reddit => "site:www.reddit.com/r/",
+            Self::Bilibili => "site:www.bilibili.com/video/",
             Self::Twitter => "site:x.com inurl:status",
             Self::Xiaohongshu => "site:www.xiaohongshu.com/explore/",
             Self::Linkedin => "site:linkedin.com/in/",
         };
         let scoped = format!("{scope} {query}");
-        let mut response =
-            web::search_with_endpoints(context, &scoped, web::MAX_SEARCH_RESULTS, false, endpoints)
-                .await?;
+        let mut response = web::search_filtered(
+            context,
+            &scoped,
+            web::MAX_SEARCH_RESULTS,
+            endpoints,
+            |hits| self.filter(hits, count),
+        )
+        .await?;
         response.query = query.to_owned();
-        response.results = self.filter(response.results, count);
-        response.count = response.results.len();
         Ok(response)
     }
 
     // Providers can ignore site restrictions. Validate destinations locally and
     // deduplicate by platform ID before applying the requested result limit.
-    fn filter(self, hits: Vec<web::SearchHit>, count: usize) -> Vec<web::SearchHit> {
+    pub(super) fn filter(self, hits: Vec<web::SearchHit>, count: usize) -> Vec<web::SearchHit> {
         let mut seen = HashSet::new();
         hits.into_iter()
             .filter_map(|mut hit| {
@@ -50,6 +57,8 @@ impl WebPlatform {
                 let host = url.host_str()?;
                 let path = url.path().strip_suffix('/').unwrap_or(url.path());
                 let (key, canonical) = match self {
+                    Self::Reddit => reddit_post(host, path),
+                    Self::Bilibili => bilibili_video(host, path),
                     Self::Twitter => twitter_post(host, path),
                     Self::Xiaohongshu => xiaohongshu_note(host, path),
                     Self::Linkedin => linkedin_profile(host, path),
@@ -60,6 +69,39 @@ impl WebPlatform {
             .take(count)
             .collect()
     }
+}
+
+fn reddit_post(host: &str, path: &str) -> Option<(String, Url)> {
+    if !matches!(host, "www.reddit.com" | "reddit.com" | "old.reddit.com") {
+        return None;
+    }
+    let (community, rest) = path.strip_prefix("/r/")?.split_once("/comments/")?;
+    let id = rest.split('/').next()?;
+    if community.is_empty()
+        || !community
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || id.is_empty()
+        || !id.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    // Drop the slug and any comment ID so that each thread appears only once.
+    let id = id.to_ascii_lowercase();
+    let url = Url::parse(&format!(
+        "https://www.reddit.com/r/{community}/comments/{id}/"
+    ))
+    .ok()?;
+    Some((id, url))
+}
+
+fn bilibili_video(host: &str, path: &str) -> Option<(String, Url)> {
+    if host != "www.bilibili.com" {
+        return None;
+    }
+    let id = canonical_bvid(path.strip_prefix("/video/")?)?;
+    let url = Url::parse(&format!("https://www.bilibili.com/video/{id}")).ok()?;
+    Some((id.to_owned(), url))
 }
 
 fn twitter_post(host: &str, path: &str) -> Option<(String, Url)> {

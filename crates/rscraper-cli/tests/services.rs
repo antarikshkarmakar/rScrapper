@@ -201,6 +201,9 @@ fn reddit_and_bilibili_use_typed_bounded_json_models() {
     assert_eq!(bilibili.count, 1);
     assert_eq!(bilibili.results[0].title, "Learn Rust");
     assert_eq!(bilibili.results[0].author, "up-user");
+    let direct = serde_json::to_value(&bilibili).unwrap();
+    assert!(direct.get("provider").is_none());
+    assert!(direct.get("fallback_warning").is_none());
 }
 
 #[test]
@@ -469,6 +472,34 @@ async fn social_web_returns_only_distinct_public_results_without_using_cookies()
     }
     for (platform, scope, candidates, expected) in [
         (
+            Reddit,
+            "site:www.reddit.com/r/",
+            [
+                "https://www.reddit.com/r/rust/",
+                "https://www.reddit.com/r/rust/comments/abc123/topic/?share=1",
+                "https://old.reddit.com/r/rust/comments/abc123/topic/reply/",
+                "https://reddit.com/r/playrust/comments/def456/",
+            ],
+            [
+                "https://www.reddit.com/r/rust/comments/abc123/",
+                "https://www.reddit.com/r/playrust/comments/def456/",
+            ],
+        ),
+        (
+            Bilibili,
+            "site:www.bilibili.com/video/",
+            [
+                "https://www.bilibili.com/video/invalid",
+                "https://www.bilibili.com/video/BV1fixture01?tracking=secret",
+                "https://www.bilibili.com/video/BV1fixture01/",
+                "https://www.bilibili.com/video/BV1fixture02",
+            ],
+            [
+                "https://www.bilibili.com/video/BV1fixture01",
+                "https://www.bilibili.com/video/BV1fixture02",
+            ],
+        ),
+        (
             Twitter,
             "site:x.com inurl:status",
             [
@@ -551,6 +582,100 @@ async fn social_web_returns_only_distinct_public_results_without_using_cookies()
             assert!(hit.markdown.is_none() && hit.scrape_error.is_none());
         }
     }
+}
+
+#[tokio::test]
+async fn social_web_tries_bing_if_duckduckgo_only_returns_unrelated_pages() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    use social::WebPlatform::*;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let requests = calls.clone();
+    let links = [
+        "https://www.bilibili.com/video/BV1fixture01?tracking=secret",
+        "https://uk.linkedin.com/in/fixture/?trk=secret",
+        "https://old.reddit.com/r/rust/comments/abc123/topic/",
+    ];
+    let html: String = links
+        .iter()
+        .map(|target| {
+            let encoded = URL_SAFE_NO_PAD.encode(target);
+            format!(
+                r#"<li class="b_algo"><h2><a href="https://www.bing.com/ck/a?u=a1{encoded}">Hit</a></h2></li>"#
+            )
+        })
+        .collect();
+    let server = TestServer::spawn(move |target, _| {
+        requests.fetch_add(1, Ordering::SeqCst);
+        if target.starts_with("/ddg?") {
+            TestResponse::html(
+                200,
+                r#"<div class="result"><a class="result__a" href="https://www.linkedin.com/jobs/">Jobs</a></div>"#,
+            )
+        } else if target.starts_with("/bing?") {
+            TestResponse::html(200, html.clone())
+        } else {
+            TestResponse::html(404, "unexpected endpoint")
+        }
+    })
+    .await;
+    let endpoints = web::SearchEndpoints {
+        duckduckgo: server.url("/ddg"),
+        bing: server.url("/bing"),
+    };
+    for (platform, expected) in [
+        (Linkedin, "https://www.linkedin.com/in/fixture/"),
+        (Bilibili, "https://www.bilibili.com/video/BV1fixture01"),
+        (Reddit, "https://www.reddit.com/r/rust/comments/abc123/"),
+    ] {
+        let response = platform
+            .search_with_endpoints(&local_context(), "rust", 1, &endpoints)
+            .await
+            .unwrap();
+        assert_eq!(calls.swap(0, Ordering::SeqCst), 2);
+        assert_eq!(response.provider, "bing");
+        assert_eq!(response.query, "rust");
+        assert_eq!(response.count, 1);
+        assert_eq!(response.results[0].url.as_str(), expected);
+        assert!(response
+            .fallback_warning
+            .unwrap()
+            .contains("no matching links"));
+    }
+}
+
+#[tokio::test]
+async fn social_web_distinguishes_an_index_challenge_from_an_empty_search() {
+    let server = TestServer::spawn(|target, _| {
+        if target.starts_with("/ddg?") {
+            TestResponse::html(
+                202,
+                r#"<form id="challenge-form" action="//duckduckgo.com/anomaly.js?secret"></form>"#,
+            )
+        } else {
+            TestResponse::html(
+                200,
+                r#"<li class="b_algo"><h2><a href="https://example.org/">Unrelated</a></h2></li>"#,
+            )
+        }
+    })
+    .await;
+    let endpoints = web::SearchEndpoints {
+        duckduckgo: server.url("/ddg"),
+        bing: server.url("/bing"),
+    };
+    let response = social::WebPlatform::Linkedin
+        .search_with_endpoints(&local_context(), "private-query", 3, &endpoints)
+        .await
+        .unwrap();
+    assert_eq!(response.count, 0);
+    assert!(response.results.is_empty());
+    let warning = response.fallback_warning.unwrap();
+    assert!(warning.contains("challenge"), "{warning}");
+    assert!(
+        warning.contains("Bing returned no matching links"),
+        "{warning}"
+    );
+    assert!(!warning.contains("secret") && !warning.contains("private-query"));
 }
 
 #[tokio::test]

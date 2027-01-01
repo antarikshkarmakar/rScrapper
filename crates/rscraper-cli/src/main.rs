@@ -254,11 +254,10 @@ async fn run(cli: &Cli) -> Result<()> {
                 web: true,
             } => {
                 let response = social::reddit_web(&context, query, *n).await?;
-                let human = if response.results.is_empty() {
-                    "No indexed Reddit posts found.".into()
-                } else {
-                    output::render_search(&response)
-                };
+                let human = output::render_search_with_empty_message(
+                    &response,
+                    "No indexed Reddit posts found.",
+                );
                 output::emit_value(cli.json, &response, &human)
             }
             SocialCmd::Reddit {
@@ -276,11 +275,7 @@ async fn run(cli: &Cli) -> Result<()> {
                 } else {
                     social::bilibili(&context, query, *n).await?
                 };
-                let human = if *web && response.results.is_empty() {
-                    "No indexed Bilibili video links found.".into()
-                } else {
-                    output::render_bilibili(&response)
-                };
+                let human = output::render_bilibili(&response);
                 output::emit_value(cli.json, &response, &human)
             }
             SocialCmd::Xiaohongshu { query, options } => {

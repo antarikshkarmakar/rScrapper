@@ -143,12 +143,16 @@ pub fn render_read(response: &web::ReadResponse) -> String {
 }
 
 pub fn render_search(response: &web::SearchResponse) -> String {
+    render_search_with_empty_message(response, "No results.")
+}
+
+pub fn render_search_with_empty_message(response: &web::SearchResponse, empty: &str) -> String {
     let mut lines = Vec::new();
     if let Some(warning) = &response.fallback_warning {
         lines.push(format!("warning: {warning}"));
     }
     if response.results.is_empty() {
-        lines.push("No results.".into());
+        lines.push(empty.into());
     }
     for (index, hit) in response.results.iter().enumerate() {
         lines.push(format!("{}. {}\n   {}", index + 1, hit.title, hit.url));
@@ -199,12 +203,20 @@ pub fn render_reddit(response: &social::RedditResponse) -> String {
 }
 
 pub fn render_bilibili(response: &social::BilibiliResponse) -> String {
-    response
-        .results
-        .iter()
-        .map(|video| format!("{} — {}", video.title, video.url))
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut lines = Vec::new();
+    if let Some(warning) = &response.fallback_warning {
+        lines.push(format!("warning: {warning}"));
+    }
+    if response.provider.is_some() && response.results.is_empty() {
+        lines.push("No indexed Bilibili video links found.".into());
+    }
+    lines.extend(
+        response
+            .results
+            .iter()
+            .map(|video| format!("{} — {}", video.title, video.url)),
+    );
+    lines.join("\n")
 }
 
 pub fn render_setup(response: &social::SetupResponse) -> String {
