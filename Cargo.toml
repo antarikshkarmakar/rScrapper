@@ -27,6 +27,7 @@ clap = { version = "4", features = ["derive"] }
 thiserror = "1"
 anyhow = "1"
 regex = "1"
+percent-encoding = "2"
 url = { version = "2", features = ["serde"] }
 futures-util = "0.3"
 encoding_rs = "0.8"

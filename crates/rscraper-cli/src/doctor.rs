@@ -275,8 +275,10 @@ fn check_cookie_files(config_dir: &std::path::Path) -> Vec<Check> {
                 return Check {
                     name: format!("cookies: {platform}"),
                     status: Status::Warn,
-                    detail: "not configured; this is optional until the platform is used".into(),
-                    fix: Some(format!("run `rscraper setup {platform}`")),
+                    detail: "direct access requires cookies, but public search works without them".into(),
+                    fix: Some(format!(
+                        "use `rscraper social {platform} --web <QUERY>` for public search via DuckDuckGo or Bing, or run `rscraper setup {platform}` for direct access"
+                    )),
                 };
             }
             Ok(_) => {}
@@ -574,6 +576,22 @@ mod tests {
             live.fetch.preflight_request(&redirected),
             Err(Error::Policy(_))
         ));
+    }
+
+    #[test]
+    fn social_web_diagnostics_distinguish_direct_search_from_public_search() {
+        let directory = TempDir::new().unwrap();
+        let checks = check_cookie_files(directory.path());
+        for platform in ["twitter", "xiaohongshu", "linkedin"] {
+            let check = checks
+                .iter()
+                .find(|check| check.name == format!("cookies: {platform}"))
+                .unwrap();
+            assert!(check.detail.contains("direct"));
+            let fix = check.fix.as_deref().unwrap();
+            assert!(fix.contains(&format!("social {platform} --web")));
+            assert!(fix.contains(&format!("setup {platform}")));
+        }
     }
 
     #[test]

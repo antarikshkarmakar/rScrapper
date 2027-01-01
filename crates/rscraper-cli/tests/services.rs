@@ -455,6 +455,134 @@ async fn authenticated_services_report_missing_cookie_files_as_authentication() 
 }
 
 #[tokio::test]
+async fn social_web_returns_only_distinct_public_results_without_using_cookies() {
+    use social::WebPlatform::*;
+    let directory = TempDir::new().unwrap();
+    let mut context = local_context();
+    context.config_dir = directory.path().to_owned();
+    for platform in ["twitter", "linkedin", "xiaohongshu"] {
+        std::fs::write(
+            directory.path().join(format!("{platform}.cookies.txt")),
+            b"invalid\rcookie-secret",
+        )
+        .unwrap();
+    }
+    for (platform, scope, candidates, expected) in [
+        (
+            Twitter,
+            "site:x.com inurl:status",
+            [
+                "https://x.com/fixture",
+                "https://twitter.com/fixture/status/123?s=20",
+                "https://x.com/other/status/123/photo/1",
+                "https://x.com/another/status/456#share",
+            ],
+            [
+                "https://x.com/fixture/status/123",
+                "https://x.com/another/status/456",
+            ],
+        ),
+        (
+            Xiaohongshu,
+            "site:www.xiaohongshu.com/explore/",
+            [
+                "https://www.xiaohongshu.com/user/profile/0123456789abcdef01234567",
+                "https://www.xiaohongshu.com/explore/0123456789abcdef01234567?xsec_token=private",
+                "https://www.xiaohongshu.com/discovery/item/0123456789abcdef01234567",
+                "https://www.xiaohongshu.com/explore/abcdef0123456789abcdef01#fragment",
+            ],
+            [
+                "https://www.xiaohongshu.com/explore/0123456789abcdef01234567",
+                "https://www.xiaohongshu.com/explore/abcdef0123456789abcdef01",
+            ],
+        ),
+        (
+            Linkedin,
+            "site:linkedin.com/in/",
+            [
+                "https://www.linkedin.com/company/example",
+                "https://uk.linkedin.com/in/example-person/?trk=private",
+                "https://www.linkedin.com/in/EXAMPLE-PERSON",
+                "https://linkedin.com/in/second-profile/",
+            ],
+            [
+                "https://www.linkedin.com/in/example-person/",
+                "https://www.linkedin.com/in/second-profile/",
+            ],
+        ),
+    ] {
+        let server = TestServer::spawn(move |target, _| {
+            let url = Url::parse(&format!("http://localhost{target}")).unwrap();
+            let query = url.query_pairs().find(|(k, _)| k == "q").unwrap().1;
+            if url.path() != "/ddg" || query != format!("{scope} rust & tea") {
+                return TestResponse::html(400, "wrong scope");
+            }
+            let html: String = candidates
+                .iter()
+                .enumerate()
+                .map(|(i, url)| {
+                    format!(
+                        r#"<div class="result">
+                            <a class="result__a" href="{url}">Title {i}</a>
+                            <div class="result__snippet">Public snippet</div>
+                        </div>"#
+                    )
+                })
+                .collect();
+            TestResponse::html(200, html)
+        })
+        .await;
+        let endpoints = web::SearchEndpoints {
+            duckduckgo: server.url("/ddg"),
+            bing: server.url("/bing"),
+        };
+        let response = platform
+            .search_with_endpoints(&context, "  rust & tea ", 2, &endpoints)
+            .await
+            .unwrap();
+        assert_eq!(response.provider, "duckduckgo");
+        assert_eq!(response.query, "rust & tea");
+        assert_eq!(response.count, 2);
+        assert_eq!(response.results.len(), 2);
+        assert_eq!(response.results[0].title, "Title 1");
+        for (hit, url) in response.results.iter().zip(expected) {
+            assert_eq!(hit.url.as_str(), url);
+            assert_eq!(hit.snippet, "Public snippet");
+            assert!(hit.markdown.is_none() && hit.scrape_error.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn social_web_keeps_the_provider_warning_when_no_public_links_match() {
+    let server = TestServer::spawn(|target, _| {
+        if target.starts_with("/ddg") {
+            return TestResponse::html(503, "Unavailable");
+        }
+        TestResponse::html(
+            200,
+            r#"<li class="b_algo"><h2><a href="https://www.linkedin.com/jobs/">Jobs</a></h2></li>"#,
+        )
+    })
+    .await;
+    let endpoints = web::SearchEndpoints {
+        duckduckgo: server.url("/ddg"),
+        bing: server.url("/bing"),
+    };
+    let response = social::WebPlatform::Linkedin
+        .search_with_endpoints(&local_context(), "rust", 3, &endpoints)
+        .await
+        .unwrap();
+    assert_eq!(response.provider, "bing");
+    assert!(response.fallback_warning.is_some());
+    assert_eq!(response.count, 0);
+    assert!(response.results.is_empty());
+    let human = output::render_search(&response);
+    assert!(human.contains(response.fallback_warning.as_deref().unwrap()));
+    assert!(human.contains("No results."));
+}
+
+#[tokio::test]
 async fn search_falls_back_on_primary_error_and_keeps_a_sanitized_warning() {
     let server = TestServer::spawn(|target, _| {
         if target.starts_with("/ddg") {

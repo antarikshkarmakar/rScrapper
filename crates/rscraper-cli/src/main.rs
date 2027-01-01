@@ -86,10 +86,24 @@ enum GithubCmd {
     },
 }
 
+#[derive(clap::Args)]
+struct SocialWebOptions {
+    /// Search public links via DuckDuckGo and optional Bing fallback without cookies. Requires a query.
+    #[arg(long)]
+    web: bool,
+    /// Maximum indexed results (1–20, default 5).
+    #[arg(short = 'n', long, requires = "web")]
+    n: Option<usize>,
+}
+
 #[derive(Subcommand)]
 enum SocialCmd {
-    /// Twitter/X timeline or search using private local cookies.
-    Twitter { query: Option<String> },
+    /// Search Twitter/X posts or read the timeline (timeline requires cookies).
+    Twitter {
+        query: Option<String>,
+        #[command(flatten)]
+        options: SocialWebOptions,
+    },
     /// Search Reddit. See `rscraper setup reddit` for OAuth configuration.
     Reddit {
         query: String,
@@ -108,10 +122,18 @@ enum SocialCmd {
         #[arg(long)]
         web: bool,
     },
-    /// Xiaohongshu search using private local cookies.
-    Xiaohongshu { query: String },
-    /// LinkedIn people search using private local cookies.
-    Linkedin { query: String },
+    /// Search Xiaohongshu notes using local cookies or the public web index.
+    Xiaohongshu {
+        query: String,
+        #[command(flatten)]
+        options: SocialWebOptions,
+    },
+    /// Search LinkedIn profiles using local cookies or the public web index.
+    Linkedin {
+        query: String,
+        #[command(flatten)]
+        options: SocialWebOptions,
+    },
 }
 
 #[tokio::main]
@@ -208,7 +230,20 @@ async fn run(cli: &Cli) -> Result<()> {
         },
         Cmd::Rss { url } => rss::parse_with_context(&context, url, cli.json).await,
         Cmd::Social(command) => match command {
-            SocialCmd::Twitter { query } => {
+            SocialCmd::Twitter { query, options } => {
+                if options.web {
+                    let query = query.as_deref().ok_or_else(|| {
+                        Error::InvalidInput("Twitter --web requires a search query".into())
+                    })?;
+                    return indexed_social(
+                        &context,
+                        social::WebPlatform::Twitter,
+                        query,
+                        options,
+                        cli.json,
+                    )
+                    .await;
+                }
                 let response = social::twitter(&context, query.as_deref()).await?;
                 let human = response.content.clone();
                 output::emit_value(cli.json, &response, &human)
@@ -248,12 +283,32 @@ async fn run(cli: &Cli) -> Result<()> {
                 };
                 output::emit_value(cli.json, &response, &human)
             }
-            SocialCmd::Xiaohongshu { query } => {
+            SocialCmd::Xiaohongshu { query, options } => {
+                if options.web {
+                    return indexed_social(
+                        &context,
+                        social::WebPlatform::Xiaohongshu,
+                        query,
+                        options,
+                        cli.json,
+                    )
+                    .await;
+                }
                 let response = social::xiaohongshu(&context, query).await?;
                 let human = response.content.clone();
                 output::emit_value(cli.json, &response, &human)
             }
-            SocialCmd::Linkedin { query } => {
+            SocialCmd::Linkedin { query, options } => {
+                if options.web {
+                    return indexed_social(
+                        &context,
+                        social::WebPlatform::Linkedin,
+                        query,
+                        options,
+                        cli.json,
+                    )
+                    .await;
+                }
                 let response = social::linkedin(&context, query).await?;
                 let human = response.content.clone();
                 output::emit_value(cli.json, &response, &human)
@@ -266,6 +321,21 @@ async fn run(cli: &Cli) -> Result<()> {
         }
         Cmd::Doctor { .. } => unreachable!("doctor was handled before default context creation"),
     }
+}
+
+async fn indexed_social(
+    context: &AppContext,
+    platform: social::WebPlatform,
+    query: &str,
+    options: &SocialWebOptions,
+    json: bool,
+) -> Result<()> {
+    let count = options.n.unwrap_or(web::DEFAULT_SEARCH_RESULTS);
+    let response = platform
+        .search_with_endpoints(context, query, count, &web::SearchEndpoints::default())
+        .await?;
+    let human = output::render_search(&response);
+    output::emit_value(json, &response, &human)
 }
 
 async fn smart_get(

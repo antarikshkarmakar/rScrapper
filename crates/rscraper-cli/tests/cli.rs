@@ -167,6 +167,82 @@ fn youtube_subs_discloses_the_optional_transcript_provider() {
 }
 
 #[test]
+fn social_web_validates_queries_and_counts_without_creating_cookie_files() {
+    let directory = TempDir::new().unwrap();
+    let state = directory.path().join("unused");
+    for platform in ["twitter", "xiaohongshu", "linkedin"] {
+        for (query, count) in [("   ", "1"), ("rust", "0"), ("rust", "21")] {
+            let output = rscraper()
+                .env("RSCRAPER_HOME", &state)
+                .args(["--json", "social", platform, "--web", query, "-n", count])
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(value["error"]["code"], "invalid_input", "{platform}");
+            assert!(output.stderr.is_empty());
+        }
+    }
+    assert!(!state.exists());
+}
+
+#[test]
+fn social_web_requires_an_explicit_query_for_twitter_and_preserves_the_private_timeline() {
+    let directory = TempDir::new().unwrap();
+    for (args, code) in [
+        (vec!["twitter", "--web"], "invalid_input"),
+        (vec!["twitter"], "authentication"),
+        (vec!["twitter", "rust"], "authentication"),
+        (vec!["xiaohongshu", "rust"], "authentication"),
+        (vec!["linkedin", "rust"], "authentication"),
+    ] {
+        let output = rscraper()
+            .env("RSCRAPER_HOME", directory.path())
+            .args(["--json", "social"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["error"]["code"], code);
+        assert!(output.stderr.is_empty());
+    }
+}
+
+#[test]
+fn social_web_is_disclosed_in_help_and_setup_alongside_direct_cookie_setup() {
+    let directory = TempDir::new().unwrap();
+    for platform in ["twitter", "xiaohongshu", "linkedin"] {
+        let help = rscraper()
+            .args(["social", platform, "--help"])
+            .output()
+            .unwrap();
+        assert!(help.status.success());
+        let output = rscraper()
+            .env("RSCRAPER_HOME", directory.path().join("state"))
+            .args(["--json", "setup", platform])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        for text in [
+            String::from_utf8(help.stdout).unwrap(),
+            value["steps"].to_string(),
+        ] {
+            assert!(
+                text.contains("--web") && text.contains("DuckDuckGo") && text.contains("Bing"),
+                "{platform}"
+            );
+        }
+        assert_eq!(value["needs_login"], "optional");
+        assert!(value["cookie_path"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("{platform}.cookies.txt")));
+    }
+}
+
+#[test]
 fn reddit_setup_explains_oauth_without_installing_placeholder_credentials() {
     let directory = TempDir::new().unwrap();
     let output = rscraper()

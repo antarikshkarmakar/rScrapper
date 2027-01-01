@@ -20,6 +20,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 clap = { workspace = true }
 anyhow = { workspace = true }
+percent-encoding = { workspace = true }
 url = { workspace = true }
 scraper = { workspace = true }
 feed-rs = { workspace = true }

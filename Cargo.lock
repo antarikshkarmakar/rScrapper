@@ -2153,6 +2153,7 @@ dependencies = [
  "feed-rs",
  "futures-util",
  "libc",
+ "percent-encoding",
  "quick-xml 0.41.0",
  "rcgen",
  "reqwest",

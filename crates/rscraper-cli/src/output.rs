@@ -143,12 +143,12 @@ pub fn render_read(response: &web::ReadResponse) -> String {
 }
 
 pub fn render_search(response: &web::SearchResponse) -> String {
-    if response.results.is_empty() {
-        return "No results.".into();
-    }
     let mut lines = Vec::new();
     if let Some(warning) = &response.fallback_warning {
         lines.push(format!("warning: {warning}"));
+    }
+    if response.results.is_empty() {
+        lines.push("No results.".into());
     }
     for (index, hit) in response.results.iter().enumerate() {
         lines.push(format!("{}. {}\n   {}", index + 1, hit.title, hit.url));

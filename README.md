@@ -154,16 +154,38 @@ rscraper github readme <OWNER_REPO>
 rscraper github issues <OWNER_REPO> [-n <N>]
 rscraper rss <URL>
 rscraper social twitter [QUERY]
+rscraper social twitter --web <QUERY> [-n <N>]
 rscraper social reddit <QUERY> [-n <N>] [--web]
 rscraper social bilibili <QUERY> [-n <N>] [--web]
-rscraper social xiaohongshu <QUERY>
-rscraper social linkedin <QUERY>
+rscraper social xiaohongshu <QUERY> [--web [-n <N>]]
+rscraper social linkedin <QUERY> [--web [-n <N>]]
 rscraper setup <PLATFORM>
 rscraper doctor [--json] [--live]
 ```
 
-`get` and search default to 5 results; GitHub issues and Reddit default to 10;
-Bilibili defaults to 5. CLI parsers enforce their documented maxima.
+`get`, search and Bilibili default to 5 results. GitHub issues and Reddit
+default to 10.
+
+#### Twitter/X, Xiaohongshu and LinkedIn without cookies
+
+Use `--web` to find indexed X posts, Xiaohongshu notes or LinkedIn profiles.
+No setup is needed. These commands send the query to DuckDuckGo and may use
+Bing, so avoid sensitive search terms.
+
+```sh
+rscraper social twitter --web "rust programming" -n 3
+rscraper social xiaohongshu --web "上海 咖啡" -n 3
+rscraper social linkedin --web "software engineer" -n 3
+```
+
+Web mode requires a query and accepts `-n` from 1 to 20 (default 5).
+It returns distinct links, titles and snippets in the usual search format.
+With `--json`, the response includes the provider and result count. The CLI
+doesn't open the links or use platform cookies. Results can be incomplete
+or empty, and opening a link yourself may require signing in.
+
+Without `--web`, direct searches and the no-query Twitter timeline still
+require local cookies. Missing cookies never trigger a public search.
 
 #### Reddit search
 

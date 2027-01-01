@@ -1,5 +1,8 @@
 //! Typed public and authenticated social-platform adapters.
 
+mod indexed;
+pub use indexed::WebPlatform;
+
 use crate::context::AppContext;
 use crate::cookies::{
     create_private_file_if_missing, ensure_private_directory, load_platform_cookies,
@@ -480,7 +483,7 @@ fn reddit_web_posts(
     let mut seen = std::collections::HashSet::new();
     hits.into_iter()
         .filter_map(|mut hit| {
-            let url = reddit_search_destination(hit.url)?;
+            let url = search_destination(hit.url)?;
             if !http_url(&url)
                 || url.scheme() != "https"
                 || url.port().is_some()
@@ -518,7 +521,7 @@ fn reddit_web_posts(
 }
 
 // Decode at most one Bing link locally, then validate it like a direct result.
-fn reddit_search_destination(url: Url) -> Option<Url> {
+fn search_destination(url: Url) -> Option<Url> {
     use base64::{engine::general_purpose::URL_SAFE_PAD_INDIFFERENT, Engine as _};
 
     if url.host_str() != Some("www.bing.com") {
@@ -718,6 +721,9 @@ pub fn setup(context: &AppContext, platform: &str) -> Result<SetupResponse> {
         }
     };
 
+    let web_step = || {
+        format!("For public search without cookies, use `rscraper social {canonical} --web <QUERY>`. This sends the query to DuckDuckGo and may use Bing.")
+    };
     let (needs_login, steps, file_name, template): (
         &'static str,
         Vec<String>,
@@ -725,9 +731,10 @@ pub fn setup(context: &AppContext, platform: &str) -> Result<SetupResponse> {
         Option<&'static [u8]>,
     ) = match canonical {
         "twitter" => (
-            "yes",
+            "optional",
             vec![
-                "Log in to X/Twitter in your normal browser.".into(),
+                web_step(),
+                "For your timeline or direct search, log in to X/Twitter in your normal browser.".into(),
                 "Export only the cookies needed for x.com.".into(),
                 "Save them as name=value lines in the private file shown below.".into(),
             ],
@@ -756,18 +763,20 @@ pub fn setup(context: &AppContext, platform: &str) -> Result<SetupResponse> {
             None,
         ),
         "xiaohongshu" => (
-            "yes",
+            "optional",
             vec![
-                "Log in to Xiaohongshu in your normal browser.".into(),
+                web_step(),
+                "For direct search, log in to Xiaohongshu in your normal browser.".into(),
                 "Export the web_session cookie into the private file.".into(),
             ],
             Some("xiaohongshu.cookies.txt"),
             Some(b"# Replace the placeholder\nweb_session=<paste>\n"),
         ),
         "linkedin" => (
-            "yes",
+            "optional",
             vec![
-                "Log in to LinkedIn in your normal browser.".into(),
+                web_step(),
+                "For direct search, log in to LinkedIn in your normal browser.".into(),
                 "Export li_at and JSESSIONID into the private file.".into(),
             ],
             Some("linkedin.cookies.txt"),
