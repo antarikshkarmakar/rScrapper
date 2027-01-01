@@ -1,5 +1,7 @@
 //! YouTube without an API key: subtitles + video search via public pages.
 
+mod web_transcript;
+
 use crate::{context::AppContext, web};
 use anyhow::{anyhow, Result};
 use quick_xml::encoding::Decoder;
@@ -101,9 +103,33 @@ impl std::fmt::Display for CaptionsUnavailable {
 
 impl std::error::Error for CaptionsUnavailable {}
 
+#[derive(Debug)]
+pub(crate) struct TranscriptTooLong;
+
+impl std::fmt::Display for TranscriptTooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "transcript exceeded the {MAX_CAPTION_CHARS}-character limit"
+        )
+    }
+}
+
+impl std::error::Error for TranscriptTooLong {}
+
 pub async fn subs_with_context(context: &AppContext, video: &str, json_out: bool) -> Result<()> {
+    subs_with_options(context, video, json_out, false).await
+}
+
+/// Use Scribe only when explicitly requested and YouTube returned no text.
+pub async fn subs_with_options(
+    context: &AppContext,
+    video: &str,
+    json_out: bool,
+    allow_web: bool,
+) -> Result<()> {
     let id = extract_video_id(video)
-        .ok_or_else(|| anyhow!("could not find a YouTube video ID in `{video}`"))?;
+        .ok_or_else(|| Error::InvalidInput("Expected a YouTube URL or video ID".into()))?;
 
     let watch = format!("https://www.youtube.com/watch?v={id}");
     let page = context
@@ -112,8 +138,20 @@ pub async fn subs_with_context(context: &AppContext, video: &str, json_out: bool
         .await?;
     web::ensure_success(page.status, &page.url, None)?;
 
-    let tracks = available_caption_tracks(&page.html)?;
-    let transcript = first_transcript(&id, &tracks, |url| fetch_transcript(context, url)).await?;
+    let sources = caption_sources(&page.html)?;
+    let native = first_transcript(&id, &sources.tracks, |url| fetch_transcript(context, url)).await;
+    if sources.use_web(allow_web, &id, &native) {
+        let (source, transcript) = web_transcript::fetch(context, &id).await?;
+        return web::emit(
+            json_out,
+            &json!({
+                "video": id, "url": watch, "subtitles": transcript,
+                "source": "pickscribe.com", "source_url": source,
+            }),
+            &format!("Public transcript from {source}\n\n{transcript}"),
+        );
+    }
+    let transcript = native?;
     web::emit(
         json_out,
         &json!({ "video": id, "url": watch, "subtitles": transcript }),
@@ -240,6 +278,24 @@ pub fn parse_caption_tracks(html: &str) -> CoreResult<Vec<CaptionTrack>> {
 }
 
 fn available_caption_tracks(html: &str) -> CoreResult<Vec<CaptionTrack>> {
+    Ok(caption_sources(html)?.tracks)
+}
+
+#[derive(Default)]
+struct CaptionSources {
+    tracks: Vec<CaptionTrack>,
+    public_video_id: Option<String>,
+}
+
+impl CaptionSources {
+    fn use_web(&self, enabled: bool, id: &str, native: &Result<String>) -> bool {
+        enabled
+            && self.public_video_id.as_deref() == Some(id)
+            && matches!(native, Err(error) if error.is::<CaptionsUnavailable>())
+    }
+}
+
+fn caption_sources(html: &str) -> CoreResult<CaptionSources> {
     let document = youtube_document(html)?;
     // Only missing track data permits the language fallback. Propagate
     // interstitials, malformed tracks and rejected URLs to the caller.
@@ -250,9 +306,29 @@ fn available_caption_tracks(html: &str) -> CoreResult<Vec<CaptionTrack>> {
         value_has_caption_tracks,
     ) {
         Ok(value) => value,
-        Err(Error::UpstreamLayout { .. }) => return Ok(Vec::new()),
+        Err(Error::UpstreamLayout { .. }) => return Ok(CaptionSources::default()),
         Err(error) => return Err(error),
     };
+    // Do not disclose an ID to another service when the player is unavailable,
+    // private, unlisted or does not identify the requested video.
+    let public_video_id = value
+        .pointer("/videoDetails/videoId")
+        .and_then(Value::as_str)
+        .filter(|_| {
+            value
+                .pointer("/playabilityStatus/status")
+                .and_then(Value::as_str)
+                == Some("OK")
+                && value
+                    .pointer("/videoDetails/isPrivate")
+                    .and_then(Value::as_bool)
+                    == Some(false)
+                && value
+                    .pointer("/microformat/playerMicroformatRenderer/isUnlisted")
+                    .and_then(Value::as_bool)
+                    == Some(false)
+        })
+        .map(str::to_owned);
     let response: PlayerResponse = serde_json::from_value(value).map_err(json_parse_error)?;
     let raw_tracks = response
         .captions
@@ -282,7 +358,10 @@ fn available_caption_tracks(html: &str) -> CoreResult<Vec<CaptionTrack>> {
         });
     }
 
-    Ok(tracks)
+    Ok(CaptionSources {
+        tracks,
+        public_video_id,
+    })
 }
 
 pub fn select_caption_track<'a>(
@@ -1708,6 +1787,58 @@ fn xml_parse_error(error: impl std::fmt::Display) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_fallback_requires_opt_in_empty_captions_and_a_matching_public_video() {
+        let id = "abc_def-123";
+        let player = json!({
+            "videoDetails": {"videoId":id, "isPrivate":false},
+            "playabilityStatus": {"status":"OK"},
+            "microformat": {"playerMicroformatRenderer":{"isUnlisted":false}}
+        });
+        let parse = |v: &Value| {
+            caption_sources(&format!(
+                "<script>var ytInitialPlayerResponse = {v};</script>"
+            ))
+            .unwrap()
+        };
+        let sources = parse(&player);
+        let empty = Err(CaptionsUnavailable.into());
+        assert!(sources.use_web(true, id, &empty));
+        assert!(!sources.use_web(false, id, &empty));
+        assert!(!sources.use_web(true, "abc_def-124", &empty));
+        assert!(!sources.use_web(true, id, &Ok("native".into())));
+        for error in [
+            Error::RateLimited {
+                retry_after_secs: None,
+            },
+            Error::HttpStatus {
+                status: 403,
+                url: Url::parse("https://www.youtube.com/").unwrap(),
+            },
+            Error::Policy("rejected".into()),
+            Error::Parse {
+                kind: "captions",
+                message: "malformed".into(),
+            },
+        ] {
+            assert!(!sources.use_web(true, id, &Err(error.into())));
+        }
+        for (field, value) in [
+            ("/videoDetails/isPrivate", json!(true)),
+            ("/playabilityStatus/status", json!("LOGIN_REQUIRED")),
+            (
+                "/microformat/playerMicroformatRenderer/isUnlisted",
+                json!(true),
+            ),
+            ("/microformat", Value::Null),
+            ("/videoDetails", Value::Null),
+        ] {
+            let mut restricted = player.clone();
+            *restricted.pointer_mut(field).unwrap() = value;
+            assert!(!parse(&restricted).use_web(true, id, &empty), "{field}");
+        }
+    }
 
     #[tokio::test]
     async fn empty_player_responses_try_original_then_a_distinct_same_language_track() {

@@ -44,6 +44,8 @@ fn error_details(error: &anyhow::Error) -> (&'static str, String) {
         core_error(error)
     } else if let Some(error) = error.downcast_ref::<youtube::CaptionsUnavailable>() {
         ("captions_unavailable", error.to_string())
+    } else if let Some(error) = error.downcast_ref::<youtube::TranscriptTooLong>() {
+        ("body_limit", error.to_string())
     } else {
         ("operation_failed", "operation failed".into())
     }
@@ -77,6 +79,16 @@ fn bilibili_rejection_never_echoes_search_terms_or_relabels_other_http_errors() 
         assert!(message.contains(&status.to_string()));
         assert!(!message.contains("private-sentinel"));
     }
+}
+
+#[test]
+fn transcript_limit_uses_characters_and_transport_limit_uses_bytes() {
+    let (code, message) = error_details(&youtube::TranscriptTooLong.into());
+    assert_eq!(code, "body_limit");
+    assert!(message.contains("character limit"));
+    let (code, message) = error_details(&Error::BodyLimit { limit: 4096 }.into());
+    assert_eq!(code, "body_limit");
+    assert!(message.contains("4096-byte limit"));
 }
 
 #[test]

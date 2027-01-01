@@ -58,7 +58,12 @@ enum Cmd {
 #[derive(Subcommand)]
 enum YoutubeCmd {
     /// Pull subtitles/transcript for a video URL or ID.
-    Subs { video: String },
+    Subs {
+        video: String,
+        /// If YouTube returns no text, send the video ID to pickscribe.com for a public transcript.
+        #[arg(long)]
+        web: bool,
+    },
     /// Search YouTube videos.
     Search {
         query: String,
@@ -176,8 +181,8 @@ async fn run(cli: &Cli) -> Result<()> {
             output::emit_value(cli.json, &response, &human)
         }
         Cmd::Youtube(command) => match command {
-            YoutubeCmd::Subs { video } => {
-                youtube::subs_with_context(&context, video, cli.json).await
+            YoutubeCmd::Subs { video, web } => {
+                youtube::subs_with_options(&context, video, cli.json, *web).await
             }
             YoutubeCmd::Search { query, n } => {
                 validate_count(*n, 100, "YouTube result count")?;
@@ -301,7 +306,7 @@ fn print_cheatsheet(json_output: bool) -> Result<()> {
   get <url-or-query>        Smart router: page / YouTube / RSS / search
   read <url>                Web page to bounded Markdown
   search <query> [-n N]     DuckDuckGo search with Bing fallback
-  youtube subs <video>      Subtitles/transcript for a video
+  youtube subs <video> [--web]  Subtitles with optional public transcript fallback
   youtube search <query>    Search YouTube videos
   github repo <owner/repo>  Repository metadata
   github readme <owner/repo> Decode a README

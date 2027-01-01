@@ -147,7 +147,7 @@ rscraper [--json] [COMMAND]
 rscraper get <TARGET> [-n <N>] [--json]
 rscraper read <URL> [--json]
 rscraper search <QUERY> [-n <N>] [--scrape] [--json]
-rscraper youtube subs <VIDEO>
+rscraper youtube subs <VIDEO> [--web]
 rscraper youtube search <QUERY> [-n <N>]
 rscraper github repo <OWNER_REPO>
 rscraper github readme <OWNER_REPO>
@@ -216,6 +216,17 @@ tracks are listed, it checks the English timed-text endpoints. A listed
 track can still return no text. In that case the CLI exits unsuccessfully
 with JSON error code `captions_unavailable`. HTTP and parsing errors stop
 the operation immediately.
+
+Use `rscraper youtube subs --web <VIDEO>` to try a public Scribe transcript
+if all native requests succeed with no text. YouTube must identify the same
+video as playable, public and listed. The fallback sends only the video ID
+to `https://pickscribe.com/v/<ID>`, discards input query parameters and
+does not follow redirects. Plain text output names the source. JSON adds
+`source` and `source_url` to the usual `video`, `url` and `subtitles` fields
+when Scribe supplies the text. Third-party transcripts may be incomplete
+or inaccurate. If Scribe has no transcript, the CLI still reports
+`captions_unavailable`. Without `--web`, and for `rscraper get`, subtitles
+come only from YouTube.
 
 ### `rscraper-api`
 

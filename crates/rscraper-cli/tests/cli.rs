@@ -137,6 +137,36 @@ fn unknown_setup_platform_reports_the_actual_name_before_filesystem_mutation() {
 }
 
 #[test]
+fn youtube_subs_web_rejects_invalid_video_without_exposing_input() {
+    let output = rscraper()
+        .args([
+            "--json",
+            "youtube",
+            "subs",
+            "--web",
+            "https://youtube.com.example.org/watch?v=abc_def-123&token=private-sentinel",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["error"]["code"], "invalid_input");
+    assert!(!value.to_string().contains("private-sentinel"));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn youtube_subs_discloses_the_optional_transcript_provider() {
+    let output = rscraper()
+        .args(["youtube", "subs", "--help"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert!(help.contains("--web") && help.contains("pickscribe.com"));
+}
+
+#[test]
 fn reddit_setup_explains_oauth_without_installing_placeholder_credentials() {
     let directory = TempDir::new().unwrap();
     let output = rscraper()
